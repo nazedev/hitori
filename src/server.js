@@ -6,7 +6,7 @@ import { io } from "socket.io-client";
 import { createRequire } from "module";
 import baileys, { jidNormalizedUser } from "baileys";
 
-import { updateSettings, UguuSe } from "../lib/function.js";
+import { updateSettings, UguuSe, resolveTimeZone, resolveLocale } from "../lib/function.js";
 
 const require = createRequire(import.meta.url);
 const packageInfo = require("../package.json");
@@ -268,7 +268,7 @@ async function setupDashboard(database, storeDB, sock) {
 				await database.write(global.db);
 			} else if (target === "settings") {
 				const settingsPath = path.join(process.cwd(), "settings.js");
-				let updatedOwners = [...data.owner];
+				let updatedOwners = Array.isArray(data.owner) ? [...data.owner] : [...(global.owner || [])];
 				if (!updatedOwners.includes(botNumber)) updatedOwners.push(botNumber);
 
 				let finalMenuImage = data.menuImage;
@@ -284,6 +284,12 @@ async function setupDashboard(database, storeDB, sock) {
 					}
 				}
 
+				if (data.timezone) {
+					data.timezone = resolveTimeZone(data.timezone, resolveTimeZone(global.timezone, "Asia/Jakarta"));
+				}
+				if (data.locale) {
+					data.locale = resolveLocale(data.locale, resolveLocale(global.locale, "en"));
+				}
 				await updateSettings({
 					filePath: settingsPath,
 					botname: data.botname,
