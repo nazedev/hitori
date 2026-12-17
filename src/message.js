@@ -834,9 +834,25 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 
 	sock.sendFileUrl = async (jid, url, caption, quoted, options = {}) => {
 		const quotedOptions = { quoted, ephemeralExpiration: getEphemeralExpiration(store, jid, quoted) };
+		const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 		try {
-			const res = await fetch(url, { method: "HEAD" });
-			const mime = res.headers.get("content-type");
+			let mime = "";
+			let res = await fetch(url, { method: "HEAD", headers: { "user-agent": ua }, redirect: "follow", signal: AbortSignal.timeout(15000) }).catch(() => null);
+			if (!res || !res.ok || !res.headers.get("content-type")) {
+				res = await fetch(url, { method: "GET", headers: { "user-agent": ua, range: "bytes=0-0" }, redirect: "follow", signal: AbortSignal.timeout(15000) }).catch(() => null);
+			}
+			if (res) {
+				mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+				if (res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
+			}
+			if (!mime || mime === "application/octet-stream") {
+				const cleanPath = String(url).split("?")[0].toLowerCase();
+				if (/\.(mp4|mov|webm|mkv)$/.test(cleanPath)) mime = "video/mp4";
+				else if (/\.(jpg|jpeg|png|webp)$/.test(cleanPath)) mime = "image/jpeg";
+				else if (/\.gif$/.test(cleanPath)) mime = "image/gif";
+				else if (/\.(mp3|m4a|ogg|wav)$/.test(cleanPath)) mime = "audio/mpeg";
+				else if (/\.pdf$/.test(cleanPath)) mime = "application/pdf";
+			}
 			if (mime && mime.includes("gif")) {
 				return sock.sendMessage(jid, { video: { url }, caption, gifPlayback: true, ...options }, quotedOptions);
 			}
@@ -852,7 +868,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 			if (mime && mime.includes("audio")) {
 				return sock.sendMessage(jid, { audio: { url }, mimetype: "audio/mpeg", ...options }, quotedOptions);
 			}
-			return sock.sendMessage(jid, { document: { url }, caption, mimetype: mime, ...options }, quotedOptions);
+			return sock.sendMessage(jid, { document: { url }, caption, mimetype: mime || "application/octet-stream", ...options }, quotedOptions);
 		} catch {
 			return sock.sendMessage(jid, { text: url, ...options }, quotedOptions);
 		}
@@ -1070,10 +1086,23 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 
 	sock.sendAlbumMessage = async (jid, content = {}, options = {}) => {
 		const { album, mentions, contextInfo, ...others } = content;
+		if (!Array.isArray(album) || album.length === 0) throw new RangeError("Album is empty");
 		for (const media of album) {
 			if (!media.image && !media.video) throw new TypeError(`album[i] must have image or video property`);
 		}
-		if (album.length < 2) throw new RangeError("Minimum 2 media");
+		const safeQuoted = options?.quoted?.message && options?.quoted?.key ? options.quoted : undefined;
+		if (album.length === 1) {
+			return sock.sendMessage(
+				jid,
+				{
+					...others,
+					...album[0],
+					...(mentions ? { mentions } : {}),
+					...(contextInfo ? { contextInfo } : {}),
+				},
+				{ ...(safeQuoted ? { quoted: safeQuoted } : {}), ephemeralExpiration: getEphemeralExpiration(store, jid, safeQuoted) },
+			);
+		}
 		const medias = await generateWAMessageFromContent(
 			jid,
 			{
@@ -1082,7 +1111,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 					expectedVideoCount: album.filter((m) => m.video).length,
 				},
 			},
-			{ quoted: options?.quoted || null },
+			safeQuoted ? { quoted: safeQuoted } : {},
 		);
 		await sock.relayMessage(jid, medias.message, { messageId: medias.key.id });
 		for (const media of album) {

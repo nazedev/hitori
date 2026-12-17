@@ -17,7 +17,7 @@ import baileys, { generateWAMessageContent, jidNormalizedUser, getContentType, a
 
 import { werewolf } from "./lib/werewolf.js";
 import templateMenu from "./lib/template_menu.js";
-import { ytMp4, ytMp3, ytMp4Stream } from "./lib/scraper.js";
+import { ytMp4, ytMp3, ytMp4Stream, downloadMediaBuffer } from "./lib/scraper.js";
 import { handleAudioStickerCommand, handleAudioStickerBefore } from "./lib/audio-sticker.js";
 import { extractNativeFlowResponseId } from "./src/interactive.js";
 import { CloneBot, StopCloneBot, ListCloneBot } from "./src/clonebot.js";
@@ -30,6 +30,8 @@ import {
 	fetchJson,
 	runtime,
 	clockString,
+	resolveTimeZone,
+	resolveLocale,
 	getCachedTimeInfo,
 	sleep,
 	isUrl,
@@ -479,7 +481,7 @@ const sock = async (sock, m, store) => {
 			}
 
 			// Anti Link Group
-			if (db.groups[m.chat].antilink && !isCreator && m.isBotAdmin && !m.isAdmin) {
+			if (db.groups?.[m.chat]?.antilink && !isCreator && m.isBotAdmin && !m.isAdmin) {
 				if (budy.match("chat.whatsapp.com/")) {
 					await sock.sendMessage(m.chat, {
 						delete: {
@@ -509,7 +511,7 @@ const sock = async (sock, m, store) => {
 			}
 
 			// Anti Virtex Group
-			if (db.groups[m.chat].antivirtex && !isCreator && m.isBotAdmin && !m.isAdmin) {
+			if (db.groups?.[m.chat]?.antivirtex && !isCreator && m.isBotAdmin && !m.isAdmin) {
 				if (budy.length > 4500) {
 					await sock.sendMessage(m.chat, {
 						delete: {
@@ -727,7 +729,7 @@ const sock = async (sock, m, store) => {
 				isWin = true;
 			}
 			let winner = isSurrender ? room.game.currentTurn : room.game.winner;
-			if (isWin) {
+			if (isWin && db.users[m.sender]) {
 				db.users[m.sender].limit += 3;
 				db.users[m.sender].money += 3000;
 			}
@@ -797,8 +799,11 @@ const sock = async (sock, m, store) => {
 				else if (k.test(stage) && b.test(stage2)) win = roof.p;
 				else if (k.test(stage) && g.test(stage2)) win = roof.p2;
 				else if (stage == stage2) tie = true;
-				db.users[roof.p == win ? roof.p : roof.p2].limit += tie ? 0 : 3;
-				db.users[roof.p == win ? roof.p : roof.p2].money += tie ? 0 : 3000;
+				const suitWinner = roof.p == win ? roof.p : roof.p2;
+				if (!tie && db.users[suitWinner]) {
+					db.users[suitWinner].limit += 3;
+					db.users[suitWinner].money += 3000;
+				}
 				sock.sendMessage(
 					roof.asal,
 					{
@@ -840,7 +845,7 @@ const sock = async (sock, m, store) => {
 				tebakbom[m.sender].lolos--;
 				let brd = tebakbom[m.sender].board;
 				if (tebakbom[m.sender].lolos < 1) {
-					db.users[m.sender].money += 6000;
+					if (db.users[m.sender]) db.users[m.sender].money += 6000;
 					await m.reply(`*KAMU HEBAT ಠ⁠ᴥ⁠ಠ*\n\n${brd.join("")}\n\n*Terpilih :* ${tebakbom[m.sender].pick}\n*Sisa nyawa :* ${tebakbom[m.sender].nyawa.join("")}\n*Bomb :* ${tebakbom[m.sender].bomb}\nBonus Money 💰 *+6000*`);
 					delete tebakbom[m.sender];
 				} else m.reply(`*PILIH ANGKA*\n\n${brd.join("")}\n\nTerpilih : ${tebakbom[m.sender].pick}\nSisa nyawa : ${tebakbom[m.sender].nyawa.join("")}\nBomb : ${tebakbom[m.sender].bomb}`);
@@ -881,7 +886,7 @@ const sock = async (sock, m, store) => {
 						let randMoney = difficultyMap[kuismath[m.chat + id].mode];
 						if (!isNaN(budy)) {
 							if (budy.toLowerCase() == jawaban) {
-								db.users[m.sender].money += randMoney * 1000;
+								if (db.users[m.sender]) db.users[m.sender].money += randMoney * 1000;
 								await m.reply(`Jawaban Benar 🎉\nBonus Money 💰 *+${randMoney * 1000}*`);
 								delete kuismath[m.chat + id];
 							} else m.reply("*Jawaban Salah!*");
@@ -891,7 +896,7 @@ const sock = async (sock, m, store) => {
 						let jawabBenar = /tekateki|tebaklirik|tebaklagu|tebakkata|tebaknegara|tebakbendera/.test(gameName) ? similarity(budy.toLowerCase(), jawaban) >= almost : budy.toLowerCase() == jawaban;
 						let bonus = gameName == "caklontong" ? 9999 : gameName == "tebaklirik" ? 4299 : gameName == "susunkata" ? 2989 : 3499;
 						if (jawabBenar) {
-							db.users[m.sender].money += bonus * 1;
+							if (db.users[m.sender]) db.users[m.sender].money += bonus * 1;
 							await m.reply(`Jawaban Benar 🎉\nBonus Money 💰 *+${bonus}*`);
 							delete game[m.chat + id];
 						} else m.reply("*Jawaban Salah!*");
@@ -1357,11 +1362,11 @@ const sock = async (sock, m, store) => {
 			case "addprefix":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						await updateSettings({
 							filePath: settingsPath,
-							addPrefix: teksnya.trim(),
+							addPrefix: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} textnya`);
@@ -1371,11 +1376,11 @@ const sock = async (sock, m, store) => {
 			case "removeprefix":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						await updateSettings({
 							filePath: settingsPath,
-							removePrefix: teksnya.trim(),
+							removePrefix: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} textnya`);
@@ -1391,11 +1396,11 @@ const sock = async (sock, m, store) => {
 			case "addbadword":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						await updateSettings({
 							filePath: settingsPath,
-							addBadword: teksnya.trim(),
+							addBadword: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} textnya`);
@@ -1405,11 +1410,11 @@ const sock = async (sock, m, store) => {
 			case "delbadword":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						await updateSettings({
 							filePath: settingsPath,
-							removeBadword: teksnya.trim(),
+							removeBadword: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} textnya`);
@@ -1711,7 +1716,7 @@ const sock = async (sock, m, store) => {
 							metadata = store.groupMetadata[i] = await sock.groupMetadata(i).catch((e) => ({ ...store.groupMetadata[i] }));
 						}
 						teks += metadata?.subject
-							? `${setv} *Nama :* ${metadata.subject}\n${setv} *Admin :* ${metadata.ownerPn ? `@${metadata.ownerPn.split("@")[0]}` : "-"}\n${setv} *ID :* ${metadata.id}\n${setv} *Dibuat :* ${new Date(metadata.creation * 1000).toLocaleString("en-GB", { timeZone: global.timezone }).replace(",", "")}\n${setv} *Member :* ${metadata.participants.length}\n\n=====================\n\n`
+							? `${setv} *Nama :* ${metadata.subject}\n${setv} *Admin :* ${metadata.ownerPn ? `@${metadata.ownerPn.split("@")[0]}` : "-"}\n${setv} *ID :* ${metadata.id}\n${setv} *Dibuat :* ${new Date(metadata.creation * 1000).toLocaleString("en-GB", { timeZone: resolveTimeZone(global.timezone) }).replace(",", "")}\n${setv} *Member :* ${metadata.participants.length}\n\n=====================\n\n`
 							: "";
 					}
 					await m.reply(teks);
@@ -1844,7 +1849,7 @@ const sock = async (sock, m, store) => {
 					if (!isCreator) return m.reply(global.mess.owner);
 					let txt = `*------「 LIST PREMIUM 」------*\n\n`;
 					for (let userprem of premium) {
-						txt += `➸ *Nomer*: @${userprem.id.split("@")[0]}\n➸ *Limit*: ${db.users[userprem.id].limit}\n➸ *Money*: ${db.users[userprem.id].money.toLocaleString("id-ID")}\n➸ *Expired*: ${formatDate(userprem.expired)}\n\n`;
+						txt += `➸ *Nomer*: @${userprem.id.split("@")[0]}\n➸ *Limit*: ${db.users[userprem.id]?.limit ?? 0}\n➸ *Money*: ${(db.users[userprem.id]?.money ?? 0).toLocaleString("id-ID")}\n➸ *Expired*: ${formatDate(userprem.expired)}\n\n`;
 					}
 					m.reply(txt);
 				}
@@ -2129,11 +2134,11 @@ const sock = async (sock, m, store) => {
 			case "setbotname":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						await updateSettings({
 							filePath: settingsPath,
-							botname: teksnya.trim(),
+							botname: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} Hitori bot`);
@@ -2143,11 +2148,11 @@ const sock = async (sock, m, store) => {
 			case "setbotpackname":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						await updateSettings({
 							filePath: settingsPath,
-							packname: teksnya.trim(),
+							packname: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} By Hitori bot`);
@@ -2157,11 +2162,11 @@ const sock = async (sock, m, store) => {
 			case "setbotauthor":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						await updateSettings({
 							filePath: settingsPath,
-							author: teksnya.trim(),
+							author: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} Naze`);
@@ -2172,8 +2177,8 @@ const sock = async (sock, m, store) => {
 			case "setbotlocale":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						try {
 							Intl.DateTimeFormat(teksnya);
 						} catch {
@@ -2181,7 +2186,7 @@ const sock = async (sock, m, store) => {
 						}
 						await updateSettings({
 							filePath: settingsPath,
-							locale: teksnya.trim(),
+							locale: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} en`);
@@ -2192,12 +2197,12 @@ const sock = async (sock, m, store) => {
 			case "setbottimezone":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (text || m.quoted) {
-						const teksnya = text ? text : m.quoted.text;
+					const teksnya = (text || m.quoted?.text || "").trim();
+					if (teksnya) {
 						if (!timez.includes(teksnya)) return m.reply("Timezone List:\n" + timez.map((a) => "- " + a).join("\n"));
 						await updateSettings({
 							filePath: settingsPath,
-							timezone: teksnya.trim(),
+							timezone: teksnya,
 						});
 						m.reply(global.mess.done);
 					} else m.reply(`Example: ${prefix + command} Asia/Jakarta`);
@@ -2675,19 +2680,19 @@ const sock = async (sock, m, store) => {
 					const user = Object.keys(db.users);
 					const infoUser = db.users[m.sender];
 					await m.reply(
-						`*👤Profile @${m.sender.split("@")[0]} :*\n🐋User Bot : ${user.includes(m.sender) ? "True" : "False"}\n🔥User : ${isVip ? "VIP" : isPremium ? "PREMIUM" : "FREE"}${isPremium ? `\n⏳Expired : ${checkStatus(m.sender, premium) ? formatDate(getExpired(m.sender, db.premium)) : "-"}` : ""}\n🎫Limit : ${infoUser.limit}\n💰Uang : ${infoUser ? infoUser.money.toLocaleString("id-ID") : "0"}`,
+						`*👤Profile @${m.sender.split("@")[0]} :*\n🐋User Bot : ${user.includes(m.sender) ? "True" : "False"}\n🔥User : ${isVip ? "VIP" : isPremium ? "PREMIUM" : "FREE"}${isPremium ? `\n⏳Expired : ${checkStatus(m.sender, premium) ? formatDate(getExpired(m.sender, db.premium)) : "-"}` : ""}\n🎫Limit : ${infoUser?.limit ?? 0}\n💰Uang : ${(infoUser?.money ?? 0).toLocaleString("id-ID")}`,
 					);
 				}
 				break;
 			case "leaderboard":
 				{
 					const entries = Object.entries(db.users)
-						.sort((a, b) => b[1].money - a[1].money)
+						.sort((a, b) => (b[1]?.money ?? 0) - (a[1]?.money ?? 0))
 						.slice(0, 10)
 						.map((entry) => entry[0]);
 					let teksnya = "╭──❍「 *LEADERBOARD* 」❍\n";
 					for (let i = 0; i < entries.length; i++) {
-						teksnya += `│• ${i + 1}. @${entries[i].split("@")[0]}\n│• Balance : ${db.users[entries[i]].money.toLocaleString("id-ID")}\n│\n`;
+						teksnya += `│• ${i + 1}. @${entries[i].split("@")[0]}\n│• Balance : ${(db.users[entries[i]]?.money ?? 0).toLocaleString("id-ID")}\n│\n`;
 					}
 					m.reply(teksnya + "╰──────❍");
 				}
@@ -4514,7 +4519,7 @@ Select Bot Settings:
 						let format = parsed.number ? parsed.number.international : num.split("@")[0];
 						let regionNames = new Intl.DisplayNames(["en"], { type: "region" });
 						let country = parsed.regionCode ? regionNames.of(parsed.regionCode) : "Unknown";
-						let wea = `WhatsApp Stalk\n\n*° Country :* ${country.toUpperCase()}\n*° Name :* ${name ? name : "-"}\n*° Format Number :* ${format}\n*° Url Api :* wa.me/${num.split("@")[0]}\n*° Mentions :* @${num.split("@")[0]}\n*° Status :* ${bio?.status || "-"}\n*° Date Status :* ${bio?.setAt ? new Date(bio.setAt).toLocaleDateString(global.locale, { year: "numeric", month: "long", day: "numeric" }) : "-"}\n\n${business ? `*WhatsApp Business Stalk*\n\n*° BusinessId :* ${business.wid}\n*° Website :* ${business.website ? business.website : "-"}\n*° Email :* ${business.email ? business.email : "-"}\n*° Category :* ${business.category}\n*° Address :* ${business.address ? business.address : "-"}\n*° Timeone :* ${business.business_hours.timezone ? business.business_hours.timezone : "-"}\n*° Description* : ${business.description ? business.description : "-"}` : "*Standard WhatsApp Account*"}`;
+						let wea = `WhatsApp Stalk\n\n*° Country :* ${country.toUpperCase()}\n*° Name :* ${name ? name : "-"}\n*° Format Number :* ${format}\n*° Url Api :* wa.me/${num.split("@")[0]}\n*° Mentions :* @${num.split("@")[0]}\n*° Status :* ${bio?.status || "-"}\n*° Date Status :* ${bio?.setAt ? new Date(bio.setAt).toLocaleDateString(resolveLocale(global.locale), { year: "numeric", month: "long", day: "numeric" }) : "-"}\n\n${business ? `*WhatsApp Business Stalk*\n\n*° BusinessId :* ${business.wid}\n*° Website :* ${business.website ? business.website : "-"}\n*° Email :* ${business.email ? business.email : "-"}\n*° Category :* ${business.category}\n*° Address :* ${business.address ? business.address : "-"}\n*° Timeone :* ${business.business_hours?.timezone || "-"}\n*° Description* : ${business.description ? business.description : "-"}` : "*Standard WhatsApp Account*"}`;
 						img ? await sock.sendMessage(m.chat, { image: { url: img }, caption: wea, mentions: [num] }, { quoted: m }) : m.reply(wea);
 					} catch (e) {
 						console.error(e);
@@ -4545,30 +4550,86 @@ Select Bot Settings:
 			case "ytplayaudio":
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
-					if (!text) return m.reply(`Example: ${prefix + command} url_youtube`);
-					const urlYt = extractUrl(text, "youtu");
+					const ytInput = text || m.quoted?.text || "";
+					if (!ytInput) return m.reply(`Example: ${prefix + command} url_youtube`);
+					const urlYt = extractUrl(ytInput, "youtu");
 					if (!urlYt || !urlYt.includes("youtu")) return m.reply("Url Tidak Mengandung Result Dari Youtube!");
 					m.react("⏳");
+					let sent = false;
+					let lastErr = null;
 					try {
-						const hasil = await ytMp3(urlYt);
-						await m.reply({
-							audio: { url: hasil.result },
-							mimetype: "audio/mpeg",
-						});
-						setLimit(m, db);
-					} catch (e) {
-						try {
-							const { result: hasil } = await fetchApi("/download/youtube", {
-								url: urlYt,
-							});
+						const { result: flv } = await fetchApi("/download/ytmp3-flvto", { url: urlYt });
+						if (flv?.link) {
+							const media = await downloadMediaBuffer(flv.link)
+								.then((r) => r.buffer)
+								.catch(() => ({ url: flv.link }));
 							await m.reply({
-								audio: { url: hasil.download },
+								audio: media,
 								mimetype: "audio/mpeg",
+								...(flv.title ? { fileName: `${String(flv.title).replace(/[\\/:*?"<>|]/g, "")}.mp3` } : {}),
 							});
-							setLimit(m, db);
-						} catch (e) {
-							m.reply(global.mess.fail);
+							sent = true;
 						}
+					} catch (e) {
+						lastErr = e;
+					}
+					if (!sent) {
+						for (const ep of ["/download/aio", "/download/aio2"]) {
+							try {
+								const { result: aio } = await fetchApi(ep, { url: urlYt });
+								const medias = Array.isArray(aio?.medias) ? aio.medias : [];
+								const aud = medias.find((x) => x.itag === 140 && x.url) || medias.find((x) => x.type === "audio" && /m4a|mp3/i.test(x.ext || x.extension || "") && x.url) || medias.find((x) => x.type === "audio" && x.url);
+								if (!aud?.url) continue;
+								const media = await downloadMediaBuffer(aud.url)
+									.then((r) => r.buffer)
+									.catch(() => ({ url: aud.url }));
+								await m.reply({
+									audio: media,
+									mimetype: /m4a|mp4/i.test(aud.ext || aud.extension || "") ? "audio/mp4" : "audio/mpeg",
+									...(aio?.title ? { fileName: `${String(aio.title).replace(/[\\/:*?"<>|]/g, "")}.mp3` } : {}),
+								});
+								sent = true;
+								break;
+							} catch (e) {
+								lastErr = e;
+							}
+						}
+					}
+					if (!sent) {
+						try {
+							const { result: hasil } = await fetchApi("/download/youtube", { url: urlYt, format: "mp3" });
+							const dlUrl = hasil?.download || hasil?.url;
+							if (dlUrl) {
+								await m.reply({ audio: { url: dlUrl }, mimetype: "audio/mpeg" });
+								sent = true;
+							}
+						} catch (e) {
+							lastErr = e;
+						}
+					}
+					if (!sent) {
+						try {
+							const hasil = await ytMp3(urlYt);
+							const media = await downloadMediaBuffer(hasil.result)
+								.then((r) => r.buffer)
+								.catch(() => ({ url: hasil.result }));
+							await m.reply({
+								audio: media,
+								mimetype: hasil.mimeType || "audio/mp4",
+								fileName: `${(hasil.title || "audio").replace(/[\\/:*?"<>|]/g, "")}.mp3`,
+							});
+							sent = true;
+						} catch (e) {
+							lastErr = e;
+						}
+					}
+					if (sent) {
+						setLimit(m, db);
+					} else {
+						console.log("[YTMP3 ERROR]", lastErr?.message || lastErr);
+						if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh audio YouTube. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh audio YouTube. " + global.mess.key);
+						m.reply(global.mess.fail);
 					}
 				}
 				break;
@@ -4577,34 +4638,71 @@ Select Bot Settings:
 			case "ytplayvideo":
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
-					if (!text) return m.reply(`Example: ${prefix + command} url_youtube`);
-					const urlYt = extractUrl(text, "youtu");
+					const ytInput = text || m.quoted?.text || "";
+					if (!ytInput) return m.reply(`Example: ${prefix + command} url_youtube`);
+					const urlYt = extractUrl(ytInput, "youtu");
 					if (!urlYt || !urlYt.includes("youtu")) return m.reply("Url Tidak Mengandung Result Dari Youtube!");
 					m.react("⏳");
-					try {
-						const hasil = await ytMp4Stream(urlYt);
-						await m.reply({
-							video: { stream: hasil.stream },
-							mimetype: hasil.mimeType || "video/mp4",
-							caption: `*📍Title:* ${hasil.title}\n*✏Description:* ${hasil.desc ? hasil.desc : ""}\n*🚀Channel:* ${hasil.channel}\n*🗓Upload at:* ${hasil.uploadDate}`,
-						});
-						setLimit(m, db);
-					} catch (e) {
+					let sent = false;
+					let lastErr = null;
+					for (const ep of ["/download/aio", "/download/aio2"]) {
 						try {
-							const { result: hasil } = await fetchApi("/download/youtube", {
-								url: urlYt,
-								format: "1080",
-							});
+							const { result: aio } = await fetchApi(ep, { url: urlYt });
+							const medias = Array.isArray(aio?.medias) ? aio.medias : [];
+							const muxed = medias.find((x) => x.itag === 22 && x.url) || medias.find((x) => x.type === "video" && x.is_audio && x.url) || medias.find((x) => x.itag === 18 && x.url);
+							if (!muxed?.url) continue;
+							const caption = `*📍Title:* ${aio.title || "-"}\n*✏Quality:* ${muxed.quality || "-"}\n*⏳Duration:* ${aio.duration ? `${aio.duration}s` : "-"}`;
+							const media = await downloadMediaBuffer(muxed.url)
+								.then((r) => r.buffer)
+								.catch(() => ({ url: muxed.url }));
 							await m.reply({
-								document: { url: hasil.download },
+								video: media,
 								mimetype: "video/mp4",
-								fileName: `${hasil.title || Date.now()}.mp4`,
-								caption: `*📍Title:* ${hasil.title}\n*✏Quality:* ${hasil.quality ? hasil.quality : ""}\n*⏳Duration:* ${hasil.duration}`,
+								caption,
 							});
-							setLimit(m, db);
+							sent = true;
+							break;
 						} catch (e) {
-							m.reply(global.mess.fail);
+							lastErr = e;
 						}
+					}
+					if (!sent) {
+						try {
+							const { result: hasil } = await fetchApi("/download/youtube", { url: urlYt, format: "720" });
+							const dlUrl = hasil?.download || hasil?.url;
+							if (dlUrl) {
+								await m.reply({
+									document: { url: dlUrl },
+									mimetype: "video/mp4",
+									fileName: `${(hasil.title || Date.now()).toString().replace(/[\\/:*?"<>|]/g, "")}.mp4`,
+									caption: `*📍Title:* ${hasil.title || "-"}\n*✏Quality:* ${hasil.quality || "-"}\n*⏳Duration:* ${hasil.duration || "-"}`,
+								});
+								sent = true;
+							}
+						} catch (e) {
+							lastErr = e;
+						}
+					}
+					if (!sent) {
+						try {
+							const hasil = await ytMp4Stream(urlYt);
+							await m.reply({
+								video: { stream: hasil.stream },
+								mimetype: hasil.mimeType || "video/mp4",
+								caption: `*📍Title:* ${hasil.title}\n*✏Description:* ${hasil.desc ? hasil.desc : ""}\n*🚀Channel:* ${hasil.channel}\n*🗓Upload at:* ${hasil.uploadDate}`,
+							});
+							sent = true;
+						} catch (e) {
+							lastErr = e;
+						}
+					}
+					if (sent) {
+						setLimit(m, db);
+					} else {
+						console.log("[YTMP4 ERROR]", lastErr?.message || lastErr);
+						if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh video YouTube. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh video YouTube. " + global.mess.key);
+						m.reply(global.mess.fail);
 					}
 				}
 				break;
@@ -4615,29 +4713,63 @@ Select Bot Settings:
 			case "igdl":
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
-					if (!text) return m.reply(`Example: ${prefix + command} url_instagram`);
-					const urlIg = extractUrl(text, "instagram.com");
+					const igInput = text || m.quoted?.text || "";
+					if (!igInput) return m.reply(`Example: ${prefix + command} url_instagram`);
+					const urlIg = extractUrl(igInput, "instagram.com");
 					if (!urlIg || !urlIg.includes("instagram.com")) return m.reply("Url Tidak Mengandung Result Dari Instagram!");
 					m.react("⏳");
 					try {
-						let hasil = await fetchApi("/download/instagram2", { url: urlIg });
-						if (hasil.result?.media?.length > 1) {
+						let mediaList = [];
+						let title = "-";
+						let lastErr = null;
+						for (const ep of ["/download/instagram2", "/download/instagram3", "/download/aio2", "/download/aio", "/download/instagram"]) {
+							try {
+								const hasil = await fetchApi(ep, { url: urlIg });
+								const r = hasil?.result;
+								if (!r) continue;
+								const rawList = Array.isArray(r.media) ? r.media : Array.isArray(r.media_urls) ? r.media_urls : Array.isArray(r.medias) ? r.medias : Array.isArray(r) ? r : r.url ? [{ url: r.url, type: r.type }] : [];
+								const parsed = rawList
+									.map((a) => (typeof a === "string" ? { url: a, type: /\.mp4|video/i.test(a) ? "video" : "image" } : { url: a?.url || a?.download_link || a?.link, type: a?.type || (/mp4|video/i.test(a?.ext || a?.extension || "") ? "video" : "image") }))
+									.filter((a) => a.url && /^https?:\/\//i.test(a.url));
+								if (parsed.length > 0) {
+									mediaList = parsed;
+									title = r.title || r.caption || "-";
+									break;
+								}
+							} catch (err) {
+								lastErr = err;
+							}
+						}
+						if (!mediaList.length) {
+							if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh Instagram. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+							if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh Instagram. " + global.mess.key);
+							return m.reply("Media Tidak ditemukan!");
+						}
+						if (mediaList.length > 1) {
 							await sock.sendAlbumMessage(
 								m.chat,
 								{
-									album: hasil.result.media.map((a) => (a.type === "video" ? { video: { url: a.url } } : { image: { url: a.url } })),
-									caption: hasil.result.title,
+									album: mediaList.map((a) => (a.type === "video" ? { video: { url: a.url } } : { image: { url: a.url } })),
+									caption: `*📍Title:* ${title}`,
 								},
 								{ quoted: m },
 							);
-						} else if (hasil.result?.media?.length == 1) {
-							await sock.sendFileUrl(m.chat, hasil.result.media[0].url, `*📍Title:* ${hasil.result.title}`, m);
 						} else {
-							m.reply("Media Tidak ditemukan!");
+							const item = mediaList[0];
+							const buf = await downloadMediaBuffer(item.url)
+								.then((r) => r.buffer)
+								.catch(() => null);
+							if (buf) {
+								await m.reply(item.type === "video" ? { video: buf, mimetype: "video/mp4", caption: `*📍Title:* ${title}` } : { image: buf, caption: `*📍Title:* ${title}` });
+							} else {
+								await sock.sendFileUrl(m.chat, item.url, `*📍Title:* ${title}`, m);
+							}
 						}
 						setLimit(m, db);
 					} catch (e) {
-						console.log(e);
+						console.log("[IG ERROR]", e?.message || e);
+						if (e?.statusCode === 401) return m.reply("Gagal mengunduh Instagram. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (e?.statusCode === 429) return m.reply("Gagal mengunduh Instagram. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -4653,42 +4785,154 @@ Select Bot Settings:
 			case "tiktokvideo":
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
-					if (!text) return m.reply(`Example: ${prefix + command} url_tiktok`);
-					const urlTt = extractUrl(text, "tiktok.com");
+					const ttInput = text || m.quoted?.text || "";
+					if (!ttInput) return m.reply(`Example: ${prefix + command} url_tiktok`);
+					const urlTt = extractUrl(ttInput, "tiktok.com");
 					if (!urlTt || !urlTt.includes("tiktok.com")) return m.reply("Url Tidak Mengandung Result Dari Tiktok!");
+					m.react("⏳");
 					try {
-						const hasil = await fetchApi("/download/tiktok", { url: urlTt });
-						m.react("⏳");
-						let caption_text = `*📍Title:* ${hasil.result.desc || "-"}\n*🕓Create At:* ${hasil.result.create_time}\n*🎃Author:* ${hasil.result.author.nickname} (@${hasil.result.author.unique_id})`;
-						if (hasil.result.download.type == "video") {
-							await m.reply({
-								video: {
-									url: hasil.result.download?.video?.nowm_hd || hasil.result.download?.video?.nowm,
-								},
-								caption: caption_text,
-							});
-						} else if (hasil.result.download.type == "images") {
-							await sock.sendAlbumMessage(
-								m.chat,
-								{
-									album: hasil.result.download.images.map((a) => ({
-										image: { url: a.url },
-									})),
-									caption: `*📍Title:* ${hasil.result.desc || "-"}\n*🕓Create At:* ${hasil.result.create_time}\n*🎃Author:* ${hasil.result.author.nickname} (@${hasil.result.author.unique_id})`,
-								},
-								{ quoted: m },
-							);
+						let tt = null;
+						let lastErr = null;
+						const formatTtTime = (val) => {
+							if (!val) return "-";
+							const num = Number(val);
+							if (!isNaN(num) && num > 1000000000) {
+								return new Date(num > 1e12 ? num : num * 1000).toLocaleString("id-ID");
+							}
+							return String(val);
+						};
+						try {
+							const hasil = await fetchApi("/download/tiktok", { url: urlTt });
+							const r = hasil?.result;
+							const dl = r?.download;
+							if (r && dl) {
+								const imgs = Array.isArray(dl.images) ? dl.images.map((a) => (typeof a === "string" ? a : a?.url)).filter(Boolean) : [];
+								tt = {
+									type: dl.type === "images" || imgs.length > 0 ? "images" : "video",
+									desc: r.desc || "-",
+									create_time: formatTtTime(r.create_time),
+									author: {
+										nickname: r.author?.nickname || "-",
+										unique_id: r.author?.unique_id || "-",
+									},
+									video: {
+										nowm_hd: dl.video?.nowm_hd || "",
+										nowm: dl.video?.nowm || dl.video?.wm || "",
+									},
+									images: imgs,
+									music: typeof dl.music === "string" ? dl.music : dl.music?.url || "",
+								};
+							}
+						} catch (err) {
+							lastErr = err;
+						}
+
+						if (!tt || (tt.type === "video" && !tt.video?.nowm_hd && !tt.video?.nowm) || (tt.type === "images" && !tt.images?.length)) {
+							try {
+								const hasil = await fetchApi("/download/ttdl", { url: urlTt });
+								const r = hasil?.result;
+								if (r && (r.hdplay || r.play || r.wmplay || (Array.isArray(r.images) && r.images.length))) {
+									const imgs = Array.isArray(r.images) ? r.images.map((a) => (typeof a === "string" ? a : a?.url)).filter(Boolean) : [];
+									tt = {
+										type: imgs.length > 0 ? "images" : "video",
+										desc: r.title || "-",
+										create_time: formatTtTime(r.create_time),
+										author: {
+											nickname: r.author?.nickname || "-",
+											unique_id: r.author?.unique_id || "-",
+										},
+										video: {
+											nowm_hd: r.hdplay || "",
+											nowm: r.play || r.wmplay || "",
+										},
+										images: imgs,
+										music: r.music || r.music_info?.play || "",
+									};
+								}
+							} catch (err) {
+								lastErr = err;
+							}
+						}
+
+						if (!tt || (tt.type === "video" && !tt.video?.nowm_hd && !tt.video?.nowm) || (tt.type === "images" && !tt.images?.length)) {
+							try {
+								const hasil = await fetchApi("/download/snaptik", { url: urlTt });
+								const r = hasil?.result;
+								if (r && (r.hdDownloadUrl || r.downloadUrl)) {
+									tt = {
+										type: "video",
+										desc: r.title || "-",
+										create_time: "-",
+										author: {
+											nickname: r.author?.nickname || r.author?.name || "-",
+											unique_id: r.author?.unique_id || r.author?.username || "-",
+										},
+										video: {
+											nowm_hd: r.hdDownloadUrl || "",
+											nowm: r.downloadUrl || "",
+										},
+										images: [],
+										music: r.audio || r.music || "",
+									};
+								}
+							} catch (err) {
+								lastErr = err;
+							}
+						}
+
+						if (!tt) throw lastErr || new Error("Gagal mengambil data TikTok");
+
+						const caption_text = `*📍Title:* ${tt.desc || "-"}\n*🕓Create At:* ${tt.create_time || "-"}\n*🎃Author:* ${tt.author?.nickname || "-"} (@${tt.author?.unique_id || "-"})`;
+
+						if (tt.type === "video") {
+							const candidates = [tt.video?.nowm_hd, tt.video?.nowm].filter(Boolean);
+							let sentVideo = false;
+							for (const vUrl of candidates) {
+								try {
+									const { buffer } = await downloadMediaBuffer(vUrl);
+									await m.reply({ video: buffer, mimetype: "video/mp4", caption: caption_text });
+									sentVideo = true;
+									break;
+								} catch {
+									try {
+										await m.reply({ video: { url: vUrl }, mimetype: "video/mp4", caption: caption_text });
+										sentVideo = true;
+										break;
+									} catch {}
+								}
+							}
+							if (!sentVideo) throw new Error("Gagal mengunduh file video TikTok");
+						} else if (tt.type === "images" && tt.images?.length) {
+							const imgMedia = [];
+							for (const imgUrl of tt.images) {
+								const buf = await downloadMediaBuffer(imgUrl)
+									.then((r) => r.buffer)
+									.catch(() => null);
+								imgMedia.push({ image: buf || { url: imgUrl } });
+							}
+							if (imgMedia.length === 1) {
+								await m.reply({ ...imgMedia[0], caption: caption_text });
+							} else {
+								await sock.sendAlbumMessage(m.chat, { album: imgMedia, caption: caption_text }, { quoted: m });
+							}
 						} else {
 							return m.reply("Url Tidak Valid!");
 						}
 
-						if (hasil.result.download?.music) {
-							await m.reply({ audio: { url: hasil.result.download.music }, mimetype: "audio/mpeg" });
+						if (tt.music) {
+							try {
+								const audioBuf = await downloadMediaBuffer(tt.music)
+									.then((r) => r.buffer)
+									.catch(() => null);
+								await m.reply({ audio: audioBuf || { url: tt.music }, mimetype: "audio/mpeg" });
+							} catch {}
 						}
 
 						setLimit(m, db);
 					} catch (e) {
-						console.log(e);
+						console.log("[TIKTOK ERROR]", e?.message || e);
+						if (e?.statusCode === 401) return m.reply("Gagal mengunduh TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (e?.statusCode === 429) return m.reply("Gagal mengunduh TikTok. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -4699,18 +4943,45 @@ Select Bot Settings:
 			case "tiktokaudio":
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
-					if (!text) return m.reply(`Example: ${prefix + command} url_tiktok`);
-					const urlTt = extractUrl(text, "tiktok.com");
+					const ttInput = text || m.quoted?.text || "";
+					if (!ttInput) return m.reply(`Example: ${prefix + command} url_tiktok`);
+					const urlTt = extractUrl(ttInput, "tiktok.com");
 					if (!urlTt || !urlTt.includes("tiktok.com")) return m.reply("Url Tidak Mengandung Result Dari Tiktok!");
+					m.react("⏳");
 					try {
-						const hasil = await fetchApi("/download/tiktok", { url: urlTt });
-						m.react("⏳");
+						let musicUrl = "";
+						let lastErr = null;
+						try {
+							const hasil = await fetchApi("/download/tiktok", { url: urlTt });
+							musicUrl = typeof hasil?.result?.download?.music === "string" ? hasil.result.download.music : hasil?.result?.download?.music?.url || "";
+						} catch (err) {
+							lastErr = err;
+						}
+						if (!musicUrl) {
+							try {
+								const hasil = await fetchApi("/download/ttdl", { url: urlTt });
+								musicUrl = hasil?.result?.music || hasil?.result?.music_info?.play || "";
+							} catch (err) {
+								lastErr = err;
+							}
+						}
+						if (!musicUrl) {
+							if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh audio TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+							if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh audio TikTok. " + global.mess.key);
+							return m.reply("Audio TikTok tidak ditemukan!");
+						}
+						const audioBuf = await downloadMediaBuffer(musicUrl)
+							.then((r) => r.buffer)
+							.catch(() => null);
 						await m.reply({
-							audio: { url: hasil.result.download.music },
+							audio: audioBuf || { url: musicUrl },
 							mimetype: "audio/mpeg",
 						});
 						setLimit(m, db);
 					} catch (e) {
+						console.log("[TTMP3 ERROR]", e?.message || e);
+						if (e?.statusCode === 401) return m.reply("Gagal mengunduh audio TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (e?.statusCode === 429) return m.reply("Gagal mengunduh audio TikTok. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -4726,19 +4997,65 @@ Select Bot Settings:
 			case "fbvideo":
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
-					if (!text) return m.reply(`Example: ${prefix + command} url_facebook`);
-					const urlFb = extractUrl(text, "facebook.com") || extractUrl(text, "fb.watch");
-					if (!urlFb || (!urlFb.includes("facebook.com") && !urlFb.includes("fb.watch"))) return m.reply("Url Tidak Mengandung Result Dari Facebook!");
+					const fbInput = text || m.quoted?.text || "";
+					if (!fbInput) return m.reply(`Example: ${prefix + command} url_facebook`);
+					const urlFb = extractUrl(fbInput, "facebook.com") || extractUrl(fbInput, "fb.watch") || extractUrl(fbInput, "fb.com") || extractUrl(fbInput, "fb.gg");
+					if (!urlFb || !/(facebook\.com|fb\.watch|fb\.com|fb\.gg)/i.test(urlFb)) return m.reply("Url Tidak Mengandung Result Dari Facebook!");
+					m.react("⏳");
 					try {
-						const hasil = await fetchApi("/download/facebook", { url: urlFb });
-						if (!hasil.result.hd && !hasil.result.sd) {
-							m.reply("Video Tidak ditemukan!");
-						} else {
-							m.react("⏳");
-							await sock.sendFileUrl(m.chat, hasil.result.hd || hasil.result.sd, `*🎐Title:* ${hasil.result.title}`, m);
+						let fb = null;
+						let lastErr = null;
+						for (const ep of ["/download/aio2", "/download/aio"]) {
+							try {
+								const hasil = await fetchApi(ep, { url: urlFb });
+								const medias = Array.isArray(hasil?.result?.medias) ? hasil.result.medias.filter((x) => x?.url) : [];
+								if (medias.length) {
+									const hdItem = medias.find((x) => /hd|720|1080/i.test(String(x.quality || "")));
+									const sdItem = medias.find((x) => /sd|360|480/i.test(String(x.quality || "")));
+									fb = {
+										title: hasil.result.title || "Facebook Video",
+										hd: hdItem?.url || medias[0]?.url || "",
+										sd: sdItem?.url || medias[medias.length - 1]?.url || "",
+									};
+									break;
+								}
+							} catch (err) {
+								lastErr = err;
+							}
+						}
+						if (!fb) {
+							try {
+								const hasil = await fetchApi("/download/facebook", { url: urlFb });
+								if (hasil?.result?.hd || hasil?.result?.sd) {
+									fb = { title: hasil.result.title || "Facebook Video", hd: hasil.result.hd || "", sd: hasil.result.sd || "" };
+								}
+							} catch (err) {
+								lastErr = err;
+							}
+						}
+						const candidates = fb ? [fb.hd, fb.sd].filter(Boolean) : [];
+						if (!candidates.length) {
+							if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh Facebook. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+							if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh Facebook. " + global.mess.key);
+							return m.reply("Video Tidak ditemukan!");
+						}
+						let sentFb = false;
+						for (const vUrl of candidates) {
+							try {
+								const { buffer } = await downloadMediaBuffer(vUrl);
+								await m.reply({ video: buffer, mimetype: "video/mp4", caption: `*🎐Title:* ${fb.title || "Facebook Video"}` });
+								sentFb = true;
+								break;
+							} catch {}
+						}
+						if (!sentFb) {
+							await sock.sendFileUrl(m.chat, candidates[0], `*🎐Title:* ${fb.title || "Facebook Video"}`, m);
 						}
 						setLimit(m, db);
 					} catch (e) {
+						console.log("[FB ERROR]", e?.message || e);
+						if (e?.statusCode === 401) return m.reply("Gagal mengunduh Facebook. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (e?.statusCode === 429) return m.reply("Gagal mengunduh Facebook. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -4747,16 +5064,39 @@ Select Bot Settings:
 			case "mf":
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
-					if (!text) return m.reply(`Example: ${prefix + command} https://www.mediafire.com/file/xxxxxxxxx/xxxxx.zip/file`);
-					const urlMf = extractUrl(text, "mediafire.com");
+					const mfInput = text || m.quoted?.text || "";
+					if (!mfInput) return m.reply(`Example: ${prefix + command} https://www.mediafire.com/file/xxxxxxxxx/xxxxx.zip/file`);
+					const urlMf = extractUrl(mfInput, "mediafire.com");
 					if (!urlMf || !urlMf.includes("mediafire.com")) return m.reply("Url Invalid!");
+					m.react("⏳");
 					try {
-						let { result: res } = await fetchApi("/download/mediafire", {
-							url: urlMf,
-						});
+						let res = null;
+						let lastErr = null;
+						try {
+							const data = await fetchApi("/download/mediafire", { url: urlMf });
+							if (data?.result?.link) {
+								res = { filename: data.result.filename || "file", size: data.result.size || "-", link: data.result.link };
+							}
+						} catch (err) {
+							lastErr = err;
+						}
+						if (!res?.link) {
+							try {
+								const data = await fetchApi("/download/mediafire/download", { url: urlMf });
+								if (data?.result?.downloadUrl) {
+									res = { filename: data.result.fileName || "file", size: data.result.fileSize || "-", link: data.result.downloadUrl };
+								}
+							} catch (err) {
+								lastErr = err;
+							}
+						}
+						if (!res?.link) throw lastErr || new Error("Link MediaFire tidak ditemukan");
 						await sock.sendMedia(m.chat, res.link, res.filename, `*MEDIAFIRE DOWNLOADER*\n\n*${setv} Name* : ${res.filename}\n*${setv} Size* : ${res.size}`, m);
 						setLimit(m, db);
 					} catch (e) {
+						console.log("[MEDIAFIRE ERROR]", e?.message || e);
+						if (e?.statusCode === 401) return m.reply("Gagal mengunduh MediaFire. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (e?.statusCode === 429) return m.reply("Gagal mengunduh MediaFire. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -4764,28 +5104,55 @@ Select Bot Settings:
 			case "spotifydl":
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
-					if (!text) return m.reply(`Example: ${prefix + command} https://open.spotify.com/track/0JiVRyTJcJnmlwCZ854K4p`);
-					const urlSp = extractUrl(text, "open.spotify.com");
+					const spInput = text || m.quoted?.text || "";
+					if (!spInput) return m.reply(`Example: ${prefix + command} https://open.spotify.com/track/0JiVRyTJcJnmlwCZ854K4p`);
+					const urlSp = extractUrl(spInput, "open.spotify.com");
 					if (!urlSp || !urlSp.includes("open.spotify.com/track")) return m.reply("Url Invalid!");
+					m.react("⏳");
 					try {
-						const { result: hasil } = await fetchApi("/download/spotify", {
-							url: urlSp,
-						});
-						if (!hasil || !hasil.url) {
+						let audioUrl = "";
+						let trackTitle = "";
+						let lastErr = null;
+						const spEndpoints = [
+							["/download/spotify", (r) => ({ url: r?.download, title: r?.name })],
+							["/download/spotify2", (r) => ({ url: r?.downloadUrl, title: r?.title })],
+							["/download/spotify/download", (r) => ({ url: r?.download_url, title: r?.title })],
+						];
+						for (const [ep, pick] of spEndpoints) {
+							try {
+								const { result } = await fetchApi(ep, { url: urlSp });
+								const picked = pick(result);
+								if (picked?.url && /^https?:\/\//i.test(picked.url)) {
+									audioUrl = picked.url;
+									trackTitle = picked.title || "";
+									break;
+								}
+							} catch (err) {
+								lastErr = err;
+							}
+						}
+						if (!audioUrl) {
+							if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh Spotify. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+							if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh Spotify. " + global.mess.key);
 							return m.reply("❌ Gagal mengunduh lagu dari Spotify. Pastikan link valid atau coba lagi nanti.");
 						}
-						m.react("⏳");
+						const audioBuf = await downloadMediaBuffer(audioUrl)
+							.then((r) => r.buffer)
+							.catch(() => null);
 						await sock.sendMessage(
 							m.chat,
 							{
-								audio: { url: hasil.url },
+								audio: audioBuf || { url: audioUrl },
 								mimetype: "audio/mpeg",
+								...(trackTitle ? { fileName: `${String(trackTitle).replace(/[\\/:*?"<>|]/g, "")}.mp3` } : {}),
 							},
 							{ quoted: m },
 						);
 						setLimit(m, db);
 					} catch (e) {
-						console.log(e);
+						console.log("[SPOTIFYDL ERROR]", e?.message || e);
+						if (e?.statusCode === 401) return m.reply("Gagal mengunduh Spotify. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (e?.statusCode === 429) return m.reply("Gagal mengunduh Spotify. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -6098,8 +6465,8 @@ Select Bot Settings:
 ├ *Nama* : ${m.pushName ? m.pushName : "Tanpa Nama"}
 ├ *Id* : @${m.sender.split("@")[0]}
 ├ *User* : ${isVip ? "VIP" : isPremium ? "PREMIUM" : "FREE"}
-├ *Limit* : ${isVip ? "VIP" : db.users[m.sender].limit}
-├ *Money* : ${db.users[m.sender] ? db.users[m.sender].money.toLocaleString("id-ID") : "0"}
+├ *Limit* : ${isVip ? "VIP" : (db.users[m.sender]?.limit ?? 0)}
+├ *Money* : ${(db.users[m.sender]?.money ?? 0).toLocaleString("id-ID")}
 ╰─┬────❍
 ╭─┴─❍「 *BOT INFO* 」❍
 ├ *Nama Bot* : ${botname || set?.botname || "Naze Bot"}
@@ -6759,7 +7126,7 @@ Select Bot Settings:
 				}
 			}
 		}
-		const errorUrl = e?.config?.url || e?.request?.host || "";
+		const errorUrl = e?.url || e?.config?.url || e?.request?.host || "";
 		const isAxiosError = Boolean(e?.isAxiosError || e?.config || e?.response || (typeof errorUrl === "string" && errorUrl.length > 0));
 		const statusCode = e?.response?.status || e?.statusCode || e?.data;
 		if (statusCode === 500) {

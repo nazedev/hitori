@@ -20,7 +20,7 @@ import { useCustomAuthState, createSocketConfig } from "./src/auth.js";
 import { showBanner, logSuccess, logInfo } from "./src/cli/helpers.js";
 import { dataBase, cmdDel, checkStatus, checkExpired } from "./src/database.js";
 import { GroupParticipantsUpdate, MessagesUpsert, Solving, updateLidMapping } from "./src/message.js";
-import { assertInstalled, customDispatcher, compressMessage, decompressMessage, rotateBackups } from "./lib/function.js";
+import { assertInstalled, customDispatcher, compressMessage, decompressMessage, rotateBackups, resolveTimeZone } from "./lib/function.js";
 
 rotateBackups("./backup", 5);
 
@@ -71,21 +71,25 @@ global.fetchApi = async (endpoint = "/", data = {}, options = {}) => {
 				"user-agent": "Mozilla/5.0 (Linux; Android 15)",
 			};
 			const isForm = options.form || data instanceof FormData;
+			const hasAuthHeader = Boolean(options.headers?.["Authorization"] || options.headers?.["authorization"]);
+			if (apikey && !hasAuthHeader && !headers["x-api-key"]) {
+				headers = { ...headers, "x-api-key": apikey };
+			}
 			if (isForm) {
 				payload = data;
 				method = "POST";
 				headers = {
-					...(options.headers?.["Authorization"] ? {} : { apikey }),
+					...(hasAuthHeader ? {} : { apikey }),
 					...headers,
 				};
 			} else if (method !== "GET") {
 				payload = JSON.stringify({
 					...data,
-					...(options.headers?.["Authorization"] ? {} : { apikey }),
+					...(hasAuthHeader ? {} : { apikey }),
 				});
 				headers["content-type"] = "application/json";
 			} else {
-				url += "?" + new URLSearchParams({ ...data, apikey }).toString();
+				url += "?" + new URLSearchParams({ ...data, ...(hasAuthHeader ? {} : { apikey }) }).toString();
 			}
 			const fetchOptions = { method, headers, dispatcher: customDispatcher };
 			if (method !== "GET" && method !== "HEAD") fetchOptions.body = payload;
@@ -95,7 +99,11 @@ global.fetchApi = async (endpoint = "/", data = {}, options = {}) => {
 				try {
 					errorData = await res.text();
 				} catch (e) {}
-				throw new Error(`API Request Failed!\nURL: ${url}\nStatus: ${res.status} ${res.statusText}\nResponse: ${errorData || "No error message provided by server."}`);
+				const err = new Error(`API Request Failed!\nURL: ${url}\nStatus: ${res.status} ${res.statusText}\nResponse: ${errorData || "No error message provided by server."}`);
+				err.statusCode = res.status;
+				err.url = url;
+				err.responseText = errorData;
+				throw err;
 			}
 
 			if (options.stream) {
@@ -687,8 +695,10 @@ async function startNazeBot() {
 				let user = Object.keys(global.db.users);
 				let botNumber = activeSock.user?.id ? await activeSock.decodeJid(activeSock.user.id) : "";
 				for (let jid of user) {
-					const limitUser = global.db.users[jid].vip ? global.limit.vip : checkStatus(jid, global.db.premium) ? global.limit.premium : global.limit.free;
-					if (global.db?.users[jid].limit < limitUser) global.db.users[jid].limit = limitUser;
+					const u = global.db.users[jid];
+					if (!u) continue;
+					const limitUser = u.vip ? global.limit.vip : checkStatus(jid, global.db.premium) ? global.limit.premium : global.limit.free;
+					if (u.limit < limitUser) u.limit = limitUser;
 				}
 				rotateBackups("./backup", 5);
 				if (global.db?.set?.[botNumber]?.autobackup) {
@@ -720,7 +730,7 @@ async function startNazeBot() {
 			},
 			{
 				scheduled: true,
-				timezone: global.timezone,
+				timezone: resolveTimeZone(global.timezone),
 			},
 		);
 	}
@@ -734,8 +744,9 @@ async function startNazeBot() {
 	global._sholatTimeout = setTimeout(() => {
 		global.intervalSholat = setInterval(async () => {
 			const sekarang = new Date();
-			const jamSholat = sekarang.toLocaleTimeString("en-GB", { timeZone: global.timezone, hour: "2-digit", minute: "2-digit" });
-			const hariIni = sekarang.toLocaleDateString("en-CA", { timeZone: global.timezone });
+			const safeTz = resolveTimeZone(global.timezone);
+			const jamSholat = sekarang.toLocaleTimeString("en-GB", { timeZone: safeTz, hour: "2-digit", minute: "2-digit" });
+			const hariIni = sekarang.toLocaleDateString("en-CA", { timeZone: safeTz });
 			const currentSock = global.sock || sock;
 			for (const [sholat, waktu] of Object.entries(global.jadwalSholat)) {
 				if (jamSholat === waktu && global.waktusholat[sholat] !== hariIni) {
