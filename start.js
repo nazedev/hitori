@@ -4,6 +4,7 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BOOT_TIME = Date.now();
 
 let isRunning = true;
 let isRestarting = false;
@@ -13,6 +14,7 @@ function start() {
 	let args = ["--expose-gc", path.join(__dirname, "index.js"), ...process.argv.slice(2)];
 	let p = spawn(process.argv[0], args, {
 		stdio: ["inherit", "inherit", "inherit", "ipc"],
+		env: { ...process.env, BOT_START_TIME: String(BOOT_TIME) },
 	})
 		.on("message", (data) => {
 			if (data === "reset" || data === "exit") {
