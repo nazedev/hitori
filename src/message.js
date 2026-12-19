@@ -172,10 +172,19 @@ function _flushLidPersistQueue() {
 	_lidPersistQueue.clear();
 
 	import("./auth.js")
-		.then(({ saveLidMapping }) => {
+		.then(({ saveLidMappings }) => {
+			const grouped = new Map();
 			for (const { sessionPath: targetSession, lid, pn } of items) {
 				const finalPath = targetSession || _currentSessionPath || "./nazedev";
-				saveLidMapping(finalPath, lid, pn).catch(() => {});
+				let bucket = grouped.get(finalPath);
+				if (!bucket) {
+					bucket = [];
+					grouped.set(finalPath, bucket);
+				}
+				bucket.push({ lid, pn });
+			}
+			for (const [finalPath, batch] of grouped) {
+				saveLidMappings(finalPath, batch).catch(() => {});
 			}
 		})
 		.catch(() => {});
