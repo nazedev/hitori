@@ -6,7 +6,7 @@ import { io } from "socket.io-client";
 import { createRequire } from "module";
 import baileys, { jidNormalizedUser } from "baileys";
 
-import { updateSettings, UguuSe, resolveTimeZone, resolveLocale } from "../lib/function.js";
+import { updateSettings, UguuSe, resolveTimeZone, resolveLocale, getUptime } from "../lib/function.js";
 
 const require = createRequire(import.meta.url);
 const packageInfo = require("../package.json");
@@ -153,14 +153,7 @@ async function setupDashboard(database, storeDB, sock) {
 	socket.on("get_info", async (payload, callback) => {
 		const auth = await checkAuth(payload?.adminKey, payload?.botNumber, payload?.id);
 		if (!auth.success) return callback(auth);
-		if (process.send) {
-			process.send("uptime");
-			process.once("message", (uptime) => {
-				callback({ status: 200, data: { bot_name: packageInfo.name, version: packageInfo.version, author: packageInfo.author, description: packageInfo.description, uptime: `${Math.floor(uptime)} seconds` } });
-			});
-		} else {
-			callback({ status: 500, error: "Process not running with IPC" });
-		}
+		callback({ status: 200, data: { bot_name: packageInfo.name, version: packageInfo.version, author: packageInfo.author, description: packageInfo.description, uptime: `${Math.floor(getUptime())} seconds` } });
 	});
 
 	socket.on("api_process", async ({ adminKey, botNumber, id, send }, callback) => {
@@ -181,7 +174,7 @@ async function setupDashboard(database, storeDB, sock) {
 			callback({
 				success: true,
 				status: 200,
-				stats: { uptime: process.uptime(), memory: { rss: memoryUsage.rss, heapTotal: memoryUsage.heapTotal, heapUsed: memoryUsage.heapUsed, external: memoryUsage.external }, platform: process.platform, nodeVersion: process.version, cpuUsage: process.cpuUsage() },
+				stats: { uptime: getUptime(), memory: { rss: memoryUsage.rss, heapTotal: memoryUsage.heapTotal, heapUsed: memoryUsage.heapUsed, external: memoryUsage.external }, platform: process.platform, nodeVersion: process.version, cpuUsage: process.cpuUsage() },
 			});
 		} catch (error) {
 			callback({ success: false, status: 500, message: error.message });
@@ -312,14 +305,10 @@ async function setupDashboard(database, storeDB, sock) {
 					neosantara: data.APIKeys?.["https://api.neosantara.xyz/v1"],
 					setPrefixArray: data.listprefix,
 					setBadwordArray: data.badWords,
+					setLimitMap: data.limit,
+					setMoneyMap: data.money,
 					menuImage: finalMenuImage,
 				});
-				if (data.limit) {
-					for (const [role, value] of Object.entries(data.limit)) await updateSettings({ filePath: settingsPath, setLimitRole: { role, value } });
-				}
-				if (data.money) {
-					for (const [role, value] of Object.entries(data.money)) await updateSettings({ filePath: settingsPath, setMoneyRole: { role, value } });
-				}
 				Object.assign(global, data);
 				global.owner = updatedOwners;
 				if (global.db && global.db.set && global.db.set[targetJid]) {
