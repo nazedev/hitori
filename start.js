@@ -15,16 +15,16 @@ function start() {
 		stdio: ["inherit", "inherit", "inherit", "ipc"],
 	})
 		.on("message", (data) => {
-			if (data === "reset") {
-				console.log(chalk.yellow.bold("[BOT] Restarting..."));
-				isRestarting = true;
-				p.kill();
+			if (data === "reset" || data === "exit") {
+				isRestarting = data === "reset";
+				if (data === "exit") isRunning = false;
+				console.log(chalk.yellow.bold(data === "reset" ? "[BOT] Restarting..." : "[BOT] Stopping..."));
+				if (p.connected) p.send("shutdown");
+				setTimeout(() => {
+					if (!p.killed) p.kill();
+				}, 3000).unref();
 			} else if (data === "uptime") {
 				p.send(process.uptime());
-			} else if (data === "exit") {
-				isRunning = false;
-				p.kill();
-				process.exit(0);
 			}
 		})
 		.on("exit", (code) => {
