@@ -53,7 +53,7 @@ const isSslEnabled = (name, url) => {
 const serializeDbData = (data, name, stripId = false) => {
 	const isStore = name === "store" || name === "bot_store";
 	return JSON.stringify(data, (key, value) => {
-		if (stripId && typeof value === "object" && value !== null && value._id) return undefined;
+		if (stripId && key === "_id") return undefined;
 		if (typeof value === "bigint") return value.toString();
 		if (isStore && key === "array" && Array.isArray(value)) {
 			return value.map((m) => (typeof m === "object" ? compressMessage(m) : m));
@@ -328,9 +328,14 @@ class JsonDB {
 			} catch {
 				const isBakExist = await this._fileExists(this.file + ".bak");
 				if (isBakExist) {
-					const rawBakData = await fs.promises.readFile(this.file + ".bak", "utf-8");
-					data = JSON.parse(rawBakData);
-					await this.write(data, { immediate: true });
+					try {
+						const rawBakData = await fs.promises.readFile(this.file + ".bak", "utf-8");
+						data = JSON.parse(rawBakData);
+						await this.write(data, { immediate: true });
+					} catch {
+						data = this.data;
+						await this.write(this.data, { immediate: true });
+					}
 				} else {
 					data = this.data;
 					await this.write(this.data, { immediate: true });
@@ -505,12 +510,13 @@ const checkExpired = (_dir, conn) => {
 	if (_expiredTimers.has(_dir)) {
 		clearInterval(_expiredTimers.get(_dir));
 	}
+	const isGroupMode = Boolean(conn);
 	const timer = setInterval(
 		() => {
 			for (let i = _dir.length - 1; i >= 0; i--) {
 				if (Date.now() >= _dir[i].expired) {
-					const activeConn = conn || global.sock;
-					if (activeConn && typeof activeConn.groupLeave === "function") {
+					const activeConn = global.sock || conn;
+					if (isGroupMode && _dir[i]?.id?.endsWith("@g.us") && activeConn && typeof activeConn.groupLeave === "function") {
 						activeConn.groupLeave(_dir[i].id).catch(() => {});
 					}
 					console.log(`Expired: ${_dir[i].id}`);
@@ -524,7 +530,8 @@ const checkExpired = (_dir, conn) => {
 	_expiredTimers.set(_dir, timer);
 };
 
-// [LOADER]
+const isValidUserJid = (jid) => Boolean(jid && !jid.endsWith("@g.us") && !jid.endsWith("@newsletter") && !jid.endsWith("@broadcast"));
+
 async function LoadDataBase(sock, m) {
 	const botNumber = sock.user?.id ? await sock.decodeJid(sock.user.id) : "";
 	global.db = global.db || {};
@@ -536,13 +543,37 @@ async function LoadDataBase(sock, m) {
 
 	const game = global.db.game;
 	const premium = global.db.premium;
-	const senderResolved = m?.sender && sock.findJidByLid ? sock.findJidByLid(m.sender) : null;
+	const senderResolved = m?.sender && sock.findJidByLid ? sock.findJidByLid(m.sender, global.store) : null;
+	if (m?.sender?.endsWith("@lid") && senderResolved?.endsWith("@s.whatsapp.net")) {
+		const oldLidUser = global.db.users[m.sender];
+		if (oldLidUser) {
+			if (!global.db.users[senderResolved]) {
+				global.db.users[senderResolved] = oldLidUser;
+			} else {
+				if (oldLidUser.ban) global.db.users[senderResolved].ban = true;
+				if (oldLidUser.vip) global.db.users[senderResolved].vip = true;
+			}
+			delete global.db.users[m.sender];
+		}
+		m.sender = senderResolved;
+	}
+	const rawLidParticipant = m?.key?.participant?.endsWith("@lid") ? jidNormalizedUser(m.key.participant) : null;
+	if (rawLidParticipant && m?.sender?.endsWith("@s.whatsapp.net") && global.db.users[rawLidParticipant]) {
+		const oldLidUser = global.db.users[rawLidParticipant];
+		if (!global.db.users[m.sender]) {
+			global.db.users[m.sender] = oldLidUser;
+		} else {
+			if (oldLidUser.ban) global.db.users[m.sender].ban = true;
+			if (oldLidUser.vip) global.db.users[m.sender].vip = true;
+		}
+		delete global.db.users[rawLidParticipant];
+	}
 	const hadUserEntry = Boolean((m?.sender && Object.prototype.hasOwnProperty.call(global.db.users, m.sender)) || (senderResolved && Object.prototype.hasOwnProperty.call(global.db.users, senderResolved)));
 	const user = (m?.sender && global.db.users[m.sender]) || {};
 	const setBot = (botNumber && global.db.set[botNumber]) || {};
 
 	if (botNumber) global.db.set[botNumber] = setBot;
-	if (m?.sender && !m.sender.endsWith("@g.us")) global.db.users[m.sender] = user;
+	if (isValidUserJid(m?.sender)) global.db.users[m.sender] = user;
 
 	const defaultSetBot = {
 		lang: "id",
@@ -572,7 +603,7 @@ async function LoadDataBase(sock, m) {
 		botname: global.botname || "Hitori Bot",
 		packname: global.packname || "Bot WhatsApp",
 		template: "documentMessage",
-		owner: global.owner,
+		owner: [...(global.owner || [])],
 		whitelist: [],
 	};
 	for (const key in defaultSetBot) {
@@ -652,8 +683,12 @@ const groupMetadataTimers = {};
 function scheduleGroupMetaRefresh(sock, store, chatId) {
 	clearTimeout(groupMetadataTimers[chatId]);
 	groupMetadataTimers[chatId] = setTimeout(async () => {
-		store.groupMetadata[chatId] = await sock.groupMetadata(chatId).catch(() => ({ ...store.groupMetadata[chatId] }));
-		if (store.groupMetadata[chatId]?.participants) sock.updateLidMapping?.(store.groupMetadata[chatId].participants);
+		const fetched = await sock.groupMetadata(chatId).catch(() => null);
+		if (fetched?.participants?.length) {
+			const prevLabels = store.groupMetadata?.[chatId]?.memberLabels;
+			store.groupMetadata[chatId] = prevLabels ? { ...fetched, memberLabels: prevLabels } : fetched;
+			sock.updateLidMapping?.(fetched.participants);
+		}
 		delete groupMetadataTimers[chatId];
 	}, 5000);
 }
@@ -667,7 +702,7 @@ async function GroupUpdate(sock, m, store) {
 		}
 	};
 	if (!m.messageStubType || !m.isGroup) return;
-	if (!global.db?.groups?.[m.chat] || !store?.groupMetadata?.[m.chat]) return;
+	if (!store?.groupMetadata?.[m.chat]) return;
 
 	const senderPn = sock.findJidByLid?.(m.sender) || m.sender;
 	const admin = `@${senderPn.split("@")[0]}`;
@@ -715,33 +750,47 @@ async function GroupUpdate(sock, m, store) {
 	if (type === 20) {
 		scheduleGroupMetaRefresh(sock, store, m.chat);
 	} else if (type === 29 || type === 30) {
-		const rawTarget = normalizedTarget?.id || normalizedTarget;
-		if (!rawTarget) return;
-		const target = jidNormalizedUser(rawTarget);
+		const targetSet = new Set(
+			(typeof normalizedTarget === "object" && normalizedTarget ? [normalizedTarget.id, normalizedTarget.pn, normalizedTarget.phoneNumber, normalizedTarget.lid] : [normalizedTarget])
+				.filter(Boolean)
+				.map((j) => jidNormalizedUser(String(j))),
+		);
+		if (targetSet.size === 0) return;
 		const newAdminValue = type === 29 ? "admin" : null;
+		let matched = false;
 		if (metadata?.participants?.length) {
 			metadata.participants = metadata.participants.map((p) => {
-				const key = metadata.addressingMode === "lid" ? jidNormalizedUser(p.id) : jidNormalizedUser(p.phoneNumber);
-				return key === target ? { ...p, admin: newAdminValue } : p;
+				const keys = [p.id, p.phoneNumber, p.lid].filter(Boolean).map((j) => jidNormalizedUser(j));
+				if (keys.some((k) => targetSet.has(k))) {
+					matched = true;
+					return { ...p, admin: newAdminValue };
+				}
+				return p;
 			});
 		}
+		if (!matched) scheduleGroupMetaRefresh(sock, store, m.chat);
 	} else if (type === 27) {
 		const rawTarget = normalizedTarget?.id || normalizedTarget;
 		if (rawTarget && !metadata?.participants?.some((a) => a.id === rawTarget || a.phoneNumber === rawTarget)) {
 			scheduleGroupMetaRefresh(sock, store, m.chat);
 		}
 	} else if (type === 28 || type === 32) {
-		const rawTarget = normalizedTarget?.id || normalizedTarget;
-		if (!rawTarget) return;
-		if (m.fromMe && ((sock.user?.id && jidNormalizedUser(sock.user.id) == rawTarget) || (sock.user?.lid && jidNormalizedUser(sock.user.lid) == rawTarget))) {
+		const targetSet = new Set(
+			(typeof normalizedTarget === "object" && normalizedTarget ? [normalizedTarget.id, normalizedTarget.pn, normalizedTarget.phoneNumber, normalizedTarget.lid] : [normalizedTarget])
+				.filter(Boolean)
+				.map((j) => jidNormalizedUser(String(j))),
+		);
+		if (targetSet.size === 0) return;
+		const botJids = [sock.user?.id, sock.user?.lid].filter(Boolean).map((j) => jidNormalizedUser(j));
+		if (m.fromMe && botJids.some((j) => targetSet.has(j))) {
 			delete store.messages[m.chat];
 			delete store.presences[m.chat];
 			delete store.groupMetadata[m.chat];
 		}
 		if (metadata && metadata.participants) {
 			metadata.participants = metadata.participants.filter((p) => {
-				const key = metadata.addressingMode === "lid" ? jidNormalizedUser(p.id) : jidNormalizedUser(p.phoneNumber);
-				return key !== rawTarget;
+				const keys = [p.id, p.phoneNumber, p.lid].filter(Boolean).map((j) => jidNormalizedUser(j));
+				return !keys.some((k) => targetSet.has(k));
 			});
 		}
 	} else {
