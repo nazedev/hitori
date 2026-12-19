@@ -143,10 +143,11 @@ const sock = async (sock, m, store) => {
 
 		if ("_cachedOwner" in set) delete set._cachedOwner;
 		if ("_cachedBot" in set) delete set._cachedBot;
+		const globalOwnerKey = (global.owner || []).join(",");
 		const cachedOwnerInfo = ownerCache.get(set);
-		if (!cachedOwnerInfo || cachedOwnerInfo.bot !== botNumber) {
-			set.owner = [...new Set([...(global.owner || []), botNumber ? botNumber.split("@")[0] : "", ...(set?.owner || [])])].filter(Boolean);
-			ownerCache.set(set, { bot: botNumber, owner: set.owner });
+		if (!cachedOwnerInfo || cachedOwnerInfo.bot !== botNumber || cachedOwnerInfo.globalKey !== globalOwnerKey) {
+			set.owner = [...new Set([...(global.owner || []), botNumber ? botNumber.split("@")[0] : ""])].filter(Boolean);
+			ownerCache.set(set, { bot: botNumber, globalKey: globalOwnerKey, owner: set.owner });
 		}
 		ownerNumber = set.owner;
 
@@ -258,6 +259,9 @@ const sock = async (sock, m, store) => {
 			command = cleanBody.split(/ +/).shift().toLowerCase();
 			args = cleanBody.split(/ +/).slice(1);
 		}
+		m.prefix = prefix;
+		m.command = command;
+		m.args = args;
 
 		const quoted = m.quoted ? m.quoted : m;
 		const text = (global.q = args.join(" "));
@@ -446,8 +450,9 @@ const sock = async (sock, m, store) => {
 					const chats = global.loadMessage(m.chat, m.msg.key.id) || store.messages[m.chat].array.find((a) => a?.key?.id === m.msg.key.id);
 					if (!chats?.message) return;
 					const msgType = Object.keys(chats.message)[0];
-					const msgContent = chats.message[msgType];
-					if (!msgContent) return;
+					const rawContent = chats.message[msgType];
+					if (!rawContent) return;
+					const msgContent = typeof rawContent === "object" && rawContent !== null ? { ...rawContent } : rawContent;
 					if (msgContent?.fileSha256 && msgContent?.mediaKey) {
 						msgContent.mediaKey = fixBytes(msgContent.mediaKey);
 						msgContent.fileSha256 = fixBytes(msgContent.fileSha256);
@@ -613,16 +618,17 @@ const sock = async (sock, m, store) => {
 
 		// Mengetik & Anti Spam & Hit
 		if (sock.public && isCmd) {
+			if (set.antispam && !isCreator && antiSpam.isFiltered(m.sender)) {
+				console.log(chalk.bgRed("[ SPAM ] : "), chalk.black(chalk.bgHex("#1CFFF7")(`From -> ${m.sender}`), chalk.bgHex("#E015FF")(` In ${m.isGroup ? m.chat : "Private Chat"}`)));
+				return m.reply("「 ❗ 」Beri Jeda 5 Detik Per Command Kak");
+			}
+			if (!isCreator) antiSpam.addFilter(m.sender);
 			if (set.autotyping) {
 				await sock.sendPresenceUpdate("composing", m.chat);
 			}
 			if (cases.includes(command)) {
 				cmdAdd(db.hit);
 				cmdAddHit(db.hit, command);
-			}
-			if (set.antispam && antiSpam.isFiltered(m.sender)) {
-				console.log(chalk.bgRed("[ SPAM ] : "), chalk.black(chalk.bgHex("#1CFFF7")(`From -> ${m.sender}`), chalk.bgHex("#E015FF")(` In ${m.isGroup ? m.chat : "Private Chat"}`)));
-				return m.reply("「 ❗ 」Beri Jeda 5 Detik Per Command Kak");
 			}
 
 			if (command && set.didyoumean) {
@@ -655,8 +661,6 @@ const sock = async (sock, m, store) => {
 				}
 			}
 		}
-
-		if (isCmd && !isCreator) antiSpam.addFilter(m.sender);
 
 		// Cmd Media
 		let fileSha256;
@@ -1624,7 +1628,7 @@ const sock = async (sock, m, store) => {
 					const target = m.mentionedJid && m.mentionedJid[0] ? m.mentionedJid[0] : m.quoted?.sender ? m.quoted.sender : text ? (text.replace(/\D/g, "") ? text.replace(/\D/g, "") + "@s.whatsapp.net" : text.trim()) : null;
 					const nmrnya = target?.endsWith("@lid") ? sock.findJidByLid(target, store, true) : target;
 					const onWa = await sock.onWhatsApp(nmrnya);
-					if (!onWa.length > 0) return m.reply(global.mess.onWa);
+					if (!(onWa?.length > 0)) return m.reply(global.mess.onWa);
 					if (set?.owner) {
 						if (set.owner.find((a) => nmrnya.includes(a))) return m.reply("Nomer Tersebut Sudah Ada Di Owner!");
 						set.owner.push(nmrnya.split("@")[0]);
@@ -1643,7 +1647,7 @@ const sock = async (sock, m, store) => {
 					const target = m.mentionedJid && m.mentionedJid[0] ? m.mentionedJid[0] : m.quoted?.sender ? m.quoted.sender : text ? (text.replace(/\D/g, "") ? text.replace(/\D/g, "") + "@s.whatsapp.net" : text.trim()) : null;
 					const nmrnya = target?.endsWith("@lid") ? sock.findJidByLid(target, store, true) : target;
 					const onWa = await sock.onWhatsApp(nmrnya);
-					if (!onWa.length > 0) return m.reply(global.mess.onWa);
+					if (!(onWa?.length > 0)) return m.reply(global.mess.onWa);
 					if (botNumber === nmrnya) return m.reply("Nomer Bot Tidak Boleh dihapus dari owner!");
 					let list = set.owner;
 					const index = list.findIndex((o) => o === nmrnya.split("@")[0]);
