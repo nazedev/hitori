@@ -33,6 +33,8 @@ async function setupDashboard(database, storeDB, sock) {
 		reconnectionDelayMax: 10000,
 	});
 
+	const getMainSock = () => global.sock || sock;
+
 	const registerDevice = (clientObj, isMain) => {
 		if (clientObj?.user?.id) {
 			const rawId = clientObj.user.id;
@@ -48,10 +50,12 @@ async function setupDashboard(database, storeDB, sock) {
 		}
 	};
 
+	global._dashboardRegister = () => registerDevice(getMainSock(), true);
+
 	socket.on("connect", () => {
 		console.log(chalk.green("[SOCKET] ✅ Connected to Relay Server Dashboard"));
 
-		registerDevice(sock, true);
+		registerDevice(getMainSock(), true);
 
 		if (global.client && typeof global.client === "object") {
 			for (const [key, clientBot] of Object.entries(global.client)) {
@@ -63,7 +67,7 @@ async function setupDashboard(database, storeDB, sock) {
 	if (sock?.ev?.on) {
 		sock.ev.on("connection.update", ({ connection }) => {
 			if (connection === "open") {
-				registerDevice(sock, true);
+				registerDevice(getMainSock(), true);
 			}
 		});
 	}
@@ -117,8 +121,9 @@ async function setupDashboard(database, storeDB, sock) {
 			const clientDeviceId = clientObj.user.id.includes(":") ? clientObj.user.id.split(":")[1].split("@")[0] : "1";
 			return clientDeviceId === String(deviceId) || clientObj.user.id.includes(String(deviceId));
 		};
-		if (checkDeviceMatch(sock)) {
-			validClient = sock;
+		const mainSock = getMainSock();
+		if (checkDeviceMatch(mainSock)) {
+			validClient = mainSock;
 		} else if (global.client) {
 			for (const clientBot of Object.values(global.client)) {
 				if (checkDeviceMatch(clientBot)) {
@@ -260,10 +265,13 @@ async function setupDashboard(database, storeDB, sock) {
 				if (data.hit) global.db.hit = data.hit;
 				if (data.users) global.db.users = data.users;
 				if (data.groups) global.db.groups = data.groups;
-				if (data.premium) global.db.premium = data.premium;
-				if (data.sewa) global.db.sewa = data.sewa;
+				if (Array.isArray(data.premium)) global.db.premium.splice(0, global.db.premium.length, ...data.premium);
+				if (Array.isArray(data.sewa)) global.db.sewa.splice(0, global.db.sewa.length, ...data.sewa);
 				if (data.set && data.set[targetJid]) {
 					global.db.set[targetJid] = { ...(global.db.set[targetJid] || {}), ...data.set[targetJid] };
+					if (typeof data.set[targetJid].public === "boolean" && auth.clientBot) {
+						auth.clientBot.public = data.set[targetJid].public;
+					}
 				}
 				await database.write(global.db);
 			} else if (target === "settings") {
