@@ -216,7 +216,7 @@ if (!global._tempCleanupInterval) {
 assertInstalled(process.platform === "win32" ? "where ffmpeg" : "command -v ffmpeg", "FFmpeg", 0);
 logSuccess("All external dependencies are satisfied");
 
-showBanner();
+if (!process.env.HITORI_CLI_BANNER) showBanner();
 
 async function startNazeBot() {
 	try {
