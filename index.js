@@ -16,11 +16,11 @@ import { parsePhoneNumber } from "awesome-phonenumber";
 import baileys, { DisconnectReason, fetchLatestWaWebVersion } from "baileys";
 
 import { setupDashboard } from "./src/server.js";
-import { useCustomAuthState, createSocketConfig } from "./src/auth.js";
+import { useCustomAuthState, createSocketConfig, closeAuthConnections } from "./src/auth.js";
 import { showBanner, logSuccess, logInfo } from "./src/cli/helpers.js";
 import { dataBase, cmdDel, checkStatus, checkExpired } from "./src/database.js";
 import { GroupParticipantsUpdate, MessagesUpsert, Solving, updateLidMapping } from "./src/message.js";
-import { assertInstalled, customDispatcher, compressMessage, decompressMessage, rotateBackups, resolveTimeZone } from "./lib/function.js";
+import { assertInstalled, customDispatcher, compressMessage, decompressMessage, rotateBackups, resolveTimeZone, getUptime } from "./lib/function.js";
 
 rotateBackups("./backup", 5);
 
@@ -513,7 +513,11 @@ async function startNazeBot() {
 				reconnect();
 			} else if (reason === DisconnectReason.badSession) {
 				console.log("Delete Session and Scan again...");
-				reconnect();
+				if (reconnectAttempts < 3) {
+					reconnect();
+				} else {
+					process.exit(1);
+				}
 			} else if (reason === DisconnectReason.connectionReplaced) {
 				console.log("Close current Session first...");
 			} else if (reason === DisconnectReason.loggedOut) {
@@ -673,7 +677,7 @@ async function startNazeBot() {
 
 	sock.ev.on("contacts.update", (contacts) => {
 		for (const contact of contacts) {
-			if (global.store?.contacts) Object.assign(global.store.contacts[contact.id] || {}, contact);
+			if (global.store?.contacts) global.store.contacts[contact.id] = Object.assign(global.store.contacts[contact.id] || {}, contact);
 			updateLidMapping(contact);
 		}
 		if (global.store?.contacts && Object.keys(global.store.contacts).length > 5000) {
@@ -797,7 +801,7 @@ if (process.env.PORT && !global._healthServer) {
 		const healthServer = http.createServer((req, res) => {
 			if (req.url === "/" || req.url === "/health") {
 				res.writeHead(200, { "content-type": "application/json" });
-				res.end(JSON.stringify({ status: "ok", uptime: Math.floor(process.uptime()) }));
+				res.end(JSON.stringify({ status: "ok", uptime: Math.floor(getUptime()) }));
 			} else {
 				res.writeHead(404);
 				res.end("Not Found");
@@ -823,6 +827,9 @@ const cleanup = async (signal) => {
 		if (global._healthServer) global._healthServer.close();
 		if (global.db) await database.write(global.db, { immediate: true });
 		if (global.store) await storeDB.write(global.store, { immediate: true });
+		await database.close?.();
+		await storeDB.close?.();
+		await closeAuthConnections();
 	} catch (e) {
 		console.error(chalk.redBright(`[SYSTEM] Failed to write database during cleanup:`, e));
 	}
