@@ -11,7 +11,7 @@ import { useCustomAuthState, createSocketConfig } from "./auth.js";
 import { GroupParticipantsUpdate, MessagesUpsert, Solving, updateLidMapping } from "./message.js";
 
 global.client = {};
-const msgRetryCounterCache = new NodeCache();
+const msgRetryCounterCache = new NodeCache({ stdTTL: 60 * 60, useClones: false });
 const WAConnection = baileys.default || baileys.makeWASocket || baileys;
 
 async function CloneBot(sock, from, m, store) {
@@ -239,7 +239,7 @@ async function CloneBot(sock, from, m, store) {
 
 			client[from].ev.on("contacts.update", (contacts) => {
 				for (const contact of contacts) {
-					Object.assign(cloneStore.contacts[contact.id] || {}, contact);
+					cloneStore.contacts[contact.id] = Object.assign(cloneStore.contacts[contact.id] || {}, contact);
 					updateLidMapping(contact);
 				}
 				if (Object.keys(cloneStore.contacts).length > 5000) {
