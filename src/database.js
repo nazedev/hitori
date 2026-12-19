@@ -54,6 +54,7 @@ const serializeDbData = (data, name, stripId = false) => {
 	const isStore = name === "store" || name === "bot_store";
 	return JSON.stringify(data, (key, value) => {
 		if (stripId && key === "_id") return undefined;
+		if (isStore && (key === "keyId" || key === "byId" || key === "_chatAccessOrder")) return undefined;
 		if (typeof value === "bigint") return value.toString();
 		if (isStore && key === "array" && Array.isArray(value)) {
 			return value.map((m) => (typeof m === "object" ? compressMessage(m) : m));
@@ -100,44 +101,48 @@ class MongoDB {
 			this._ensureModel(mongoose);
 			return;
 		}
-		if (this.isConnecting) return;
+		if (this._connectPromise) return this._connectPromise;
 		this.isConnecting = true;
-		while (retries > 0) {
-			try {
-				console.log(`🔄 Attempting to connect to MongoDB (${this.name})... (Attempt ${6 - retries}/5)`);
-				if (!this.conn || this.conn.readyState === 0) {
-					const useSsl = isSslEnabled(this.name, this.url);
-					const { useNewUrlParser, useUnifiedTopology, useCreateIndex, useFindAndModify, ...safeOptions } = this.options || {};
-					const mongoOpts = {
-						...safeOptions,
-						...(useSsl ? { ssl: true, tls: true, tlsAllowInvalidCertificates: false } : {}),
-					};
-					this.conn = await mongoose.createConnection(this.url, mongoOpts).asPromise();
-					this.conn.on("disconnected", async () => {
-						if (this.isReconnecting) return;
-						this.isReconnecting = true;
-						console.warn(`❗ MongoDB connection lost (${this.name}). Attempting to reconnect in 5 seconds...`);
-						await new Promise((resolve) => setTimeout(resolve, 5000));
-						await this.connect();
-					});
+		this._connectPromise = (async () => {
+			while (retries > 0) {
+				try {
+					console.log(`🔄 Attempting to connect to MongoDB (${this.name})... (Attempt ${6 - retries}/5)`);
+					if (!this.conn || this.conn.readyState === 0) {
+						const useSsl = isSslEnabled(this.name, this.url);
+						const { useNewUrlParser, useUnifiedTopology, useCreateIndex, useFindAndModify, ...safeOptions } = this.options || {};
+						const mongoOpts = {
+							...safeOptions,
+							...(useSsl ? { ssl: true, tls: true, tlsAllowInvalidCertificates: false } : {}),
+						};
+						this.conn = await mongoose.createConnection(this.url, mongoOpts).asPromise();
+						this.conn.on("disconnected", async () => {
+							if (this.isReconnecting || this._closed) return;
+							this.isReconnecting = true;
+							console.warn(`❗ MongoDB connection lost (${this.name}). Attempting to reconnect in 5 seconds...`);
+							await new Promise((resolve) => setTimeout(resolve, 5000));
+							await this.connect().catch(() => {});
+						});
+					}
+					this._ensureModel(mongoose);
+					console.log(`✅ Successfully connected to MongoDB (${this.name}).`);
+					this.isReconnecting = false;
+					return;
+				} catch (e) {
+					console.error(`❌ MongoDB connection failed (${this.name}): ${e.message}`);
+					await new Promise((res) => setTimeout(res, delay));
+					retries--;
 				}
-				this._ensureModel(mongoose);
-				console.log(`✅ Successfully connected to MongoDB (${this.name}).`);
-				this.isConnecting = false;
-				this.isReconnecting = false;
-				return;
-			} catch (e) {
-				console.error(`❌ MongoDB connection failed (${this.name}): ${e.message}`);
-				await new Promise((res) => setTimeout(res, delay));
-				retries--;
 			}
-		}
-		this.isConnecting = false;
-		throw new Error(`❌ MongoDB connection failed after multiple attempts (${this.name}).`);
+			throw new Error(`❌ MongoDB connection failed after multiple attempts (${this.name}).`);
+		})().finally(() => {
+			this.isConnecting = false;
+			this._connectPromise = null;
+		});
+		return this._connectPromise;
 	};
 
 	read = async () => {
-		if ((!this.conn || this.conn.readyState !== 1) && !this.isConnecting) {
+		if (!this.conn || this.conn.readyState !== 1) {
 			await this.connect();
 		}
 		let doc = await this._model.findOne({});
@@ -154,11 +159,20 @@ class MongoDB {
 
 	write = async (data) => {
 		if (!data) return;
-		if ((!this.conn || this.conn.readyState !== 1) && !this.isConnecting) {
-			await this.connect();
+		try {
+			if (!this.conn || this.conn.readyState !== 1) {
+				await this.connect();
+			}
+			const safeData = serializeDbData(data, this.name, true);
+			await this._model.findOneAndUpdate({}, { data: safeData }, { upsert: true, returnDocument: "after", setDefaultsOnInsert: true });
+		} catch (e) {
+			console.error(`❌ Write MongoDB failed (${this.name}):`, e.message);
 		}
-		const safeData = serializeDbData(data, this.name, true);
-		await this._model.findOneAndUpdate({}, { data: safeData }, { upsert: true, returnDocument: "after", setDefaultsOnInsert: true });
+	};
+
+	close = async () => {
+		this._closed = true;
+		if (this.conn) await this.conn.close().catch(() => {});
 	};
 }
 
@@ -174,65 +188,70 @@ class SqlDB {
 	}
 
 	connect = async () => {
-		if (this.queryClient || this.isConnecting) return;
+		if (this.queryClient) return;
+		if (this._connectPromise) return this._connectPromise;
 		this.isConnecting = true;
-		try {
-			if (this.dialect === "mysql") {
-				let mysql;
-				try {
-					mysql = await import("mysql2/promise");
-				} catch {
-					throw new Error("The 'mysql2' module is not installed! Please run: npm install mysql2");
+		this._connectPromise = (async () => {
+			try {
+				if (this.dialect === "mysql") {
+					let mysql;
+					try {
+						mysql = await import("mysql2/promise");
+					} catch {
+						throw new Error("The 'mysql2' module is not installed! Please run: npm install mysql2");
+					}
+					const useSsl = isSslEnabled(this.name, this.url);
+					const poolConfig =
+						typeof this.url === "string"
+							? {
+									uri: this.url,
+									...(useSsl ? { ssl: { minVersion: "TLSv1.2", rejectUnauthorized: true } } : {}),
+								}
+							: this.url;
+					this.client = mysql.createPool(poolConfig);
+					await this.client.execute(`
+						CREATE TABLE IF NOT EXISTS \`${this.name}\` (
+							id INT AUTO_INCREMENT PRIMARY KEY,
+							data JSON NOT NULL
+						);
+					`);
+					this.queryClient = async (sql, params) => this.client.execute(sql, params);
+				} else {
+					let Pool;
+					try {
+						const pg = await import("pg");
+						Pool = pg.Pool;
+					} catch {
+						throw new Error("The 'pg' module is not installed! Please run: npm install pg");
+					}
+					const useSsl = isSslEnabled(this.name, this.url);
+					const cleanUrl = typeof this.url === "string" ? this.url.replace(/([?&])sslmode=[^&]+(&|$)/i, "$1").replace(/[?&]$/, "") : this.url;
+					this.client = new Pool({
+						connectionString: cleanUrl,
+						...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+					});
+					await this.client.query("SELECT 1");
+					await this.client.query(`
+						CREATE TABLE IF NOT EXISTS ${this.name} (
+							id SERIAL PRIMARY KEY,
+							data JSONB NOT NULL
+						);
+					`);
+					this.queryClient = async (sql, params) => this.client.query(sql, params);
 				}
-				const useSsl = isSslEnabled(this.name, this.url);
-				const poolConfig =
-					typeof this.url === "string"
-						? {
-								uri: this.url,
-								...(useSsl ? { ssl: { minVersion: "TLSv1.2", rejectUnauthorized: true } } : {}),
-							}
-						: this.url;
-				this.client = mysql.createPool(poolConfig);
-				await this.client.execute(`
-					CREATE TABLE IF NOT EXISTS \`${this.name}\` (
-						id INT AUTO_INCREMENT PRIMARY KEY,
-						data JSON NOT NULL
-					);
-				`);
-				this.queryClient = async (sql, params) => this.client.execute(sql, params);
-			} else {
-				let Pool;
-				try {
-					const pg = await import("pg");
-					Pool = pg.Pool;
-				} catch {
-					throw new Error("The 'pg' module is not installed! Please run: npm install pg");
-				}
-				const useSsl = isSslEnabled(this.name, this.url);
-				const cleanUrl = typeof this.url === "string" ? this.url.replace(/([?&])sslmode=[^&]+(&|$)/i, "$1").replace(/[?&]$/, "") : this.url;
-				this.client = new Pool({
-					connectionString: cleanUrl,
-					...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
-				});
-				await this.client.query("SELECT 1");
-				await this.client.query(`
-					CREATE TABLE IF NOT EXISTS ${this.name} (
-						id SERIAL PRIMARY KEY,
-						data JSONB NOT NULL
-					);
-				`);
-				this.queryClient = async (sql, params) => this.client.query(sql, params);
+				console.log("✅ Successfully connected to SQL Database.");
+			} catch (e) {
+				console.error(`❌ SQL connection failed: ${e.message}`);
+			} finally {
+				this.isConnecting = false;
+				this._connectPromise = null;
 			}
-			console.log("✅ Successfully connected to SQL Database.");
-		} catch (e) {
-			console.error(`❌ SQL connection failed: ${e.message}`);
-		} finally {
-			this.isConnecting = false;
-		}
+		})();
+		return this._connectPromise;
 	};
 
 	read = async () => {
-		if (!this.queryClient && !this.isConnecting) await this.connect();
+		if (!this.queryClient) await this.connect();
 		if (!this.queryClient) return {};
 		try {
 			if (this.dialect === "mysql") {
@@ -257,7 +276,7 @@ class SqlDB {
 
 	write = async (data) => {
 		if (!data) return;
-		if (!this.queryClient && !this.isConnecting) await this.connect();
+		if (!this.queryClient) await this.connect();
 		if (!this.queryClient) return;
 
 		const safeData = serializeDbData(data, this.name, true);
@@ -270,6 +289,10 @@ class SqlDB {
 		} catch (e) {
 			console.error("❌ Write SQL Database failed: ", e);
 		}
+	};
+
+	close = async () => {
+		if (this.client?.end) await this.client.end().catch(() => {});
 	};
 }
 
@@ -434,16 +457,21 @@ class JsonDB {
 			if (this._currentWritePromise) {
 				await this._currentWritePromise.catch(() => {});
 			}
-			if (this.writePending) {
-				this.writePending = false;
-				this._currentWritePromise = this._doWrite();
-				await this._currentWritePromise;
-			}
 			return;
 		}
-		this.writePending = false;
-		this._currentWritePromise = this._doWrite();
+		const runLoop = async () => {
+			do {
+				this.writePending = false;
+				await this._doWrite();
+			} while (this.writePending);
+		};
+		this._currentWritePromise = runLoop();
 		await this._currentWritePromise;
+	};
+
+	close = async () => {
+		if (this.debounceTimer) await this.flush().catch(() => {});
+		if (this._currentWritePromise) await this._currentWritePromise.catch(() => {});
 	};
 }
 
