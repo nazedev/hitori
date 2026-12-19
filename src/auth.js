@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
-import baileys, { initAuthCreds, BufferJSON, proto, Browsers, makeCacheableSignalKeyStore } from "baileys";
+import crypto from "node:crypto";
+import { initAuthCreds, BufferJSON, proto, Browsers, makeCacheableSignalKeyStore } from "baileys";
 
 const isSslEnabled = (url) => {
 	const opt = global?.database?.options;
@@ -9,82 +10,85 @@ const isSslEnabled = (url) => {
 	return typeof url === "string" && (/tidbcloud|psdb|planetscale|supabase|neon|heroku|render|azure|rds\.amazonaws|cloud|aiven/i.test(url) || /ssl=true|tls=true|sslmode=require/i.test(url));
 };
 
-/**
- * useCustomAuthState
- * Handles Baileys Auth State via MongoDB, SQL (MySQL/Postgres), or Local JSON
- * based on the provided path URL.
- */
+const detectDialect = (sessionPath) => {
+	if (/^mongodb(\+srv)?:\/\//i.test(sessionPath)) return "mongodb";
+	if (/^mysql:\/\//i.test(sessionPath)) return "mysql";
+	if (/^postgres(ql)?:\/\//i.test(sessionPath)) return "postgres";
+	return "local";
+};
 
-export const useCustomAuthState = async (sessionPath) => {
-	let dialect = "local";
+const getSessionName = (sessionPath) => "nazedev_" + crypto.createHash("md5").update(String(sessionPath)).digest("hex").slice(0, 8);
 
-	if (/^mongodb(\+srv)?:\/\//i.test(sessionPath)) {
-		dialect = "mongodb";
-	} else if (/^(mysql|postgres|postgresql)(\+srv)?:\/\//i.test(sessionPath)) {
-		dialect = "sql";
-	}
+const _authBackends = new Map();
+const _authBackendPending = new Map();
 
-	const crypto = await import("node:crypto");
-	const sessionName = "nazedev_" + crypto.createHash("md5").update(String(sessionPath)).digest("hex").slice(0, 8);
+const getAuthBackend = async (sessionPath) => {
+	const dialect = detectDialect(sessionPath);
+	if (dialect === "local") return null;
+	const cacheKey = `${dialect}|${sessionPath}`;
+	const existing = _authBackends.get(cacheKey);
+	if (existing && (!existing.isAlive || existing.isAlive())) return existing;
+	if (_authBackendPending.has(cacheKey)) return _authBackendPending.get(cacheKey);
 
-	if (dialect === "local") {
-		const folder = sessionPath === "database.json" || !sessionPath ? "nazedev" : sessionPath;
-		const { useMultiFileAuthState } = await import("baileys");
-		return await useMultiFileAuthState(folder);
-	}
-
-	let storeData, readData, removeData;
-
-	if (dialect === "mongodb") {
-		let mongoose;
-		try {
-			const mod = await import("mongoose");
-			mongoose = mod.default || mod;
-		} catch {
-			throw new Error("The 'mongoose' module is not installed! Please run: npm install mongoose");
+	const initPromise = (async () => {
+		const useSsl = isSslEnabled(sessionPath);
+		if (dialect === "mongodb") {
+			let mongoose;
+			try {
+				const mod = await import("mongoose");
+				mongoose = mod.default || mod;
+			} catch {
+				throw new Error("The 'mongoose' module is not installed! Please run: npm install mongoose");
+			}
+			const mongoConn = await mongoose
+				.createConnection(sessionPath, {
+					serverSelectionTimeoutMS: 5000,
+					...(useSsl ? { ssl: true, tls: true, tlsAllowInvalidCertificates: false } : {}),
+				})
+				.asPromise();
+			const schema = new mongoose.Schema({
+				identifier: { type: String, required: true },
+				session: { type: String, required: true },
+				value: { type: String, required: true },
+			});
+			schema.index({ session: 1, identifier: 1 }, { unique: true });
+			const AuthModel = mongoConn.models.BaileysAuth || mongoConn.model("BaileysAuth", schema);
+			const backend = {
+				dialect,
+				isAlive: () => mongoConn.readyState === 1 || mongoConn.readyState === 2,
+				storeData: async (sessionName, data, identifier) => {
+					const value = JSON.stringify(data, BufferJSON.replacer);
+					await AuthModel.updateOne({ session: sessionName, identifier }, { $set: { session: sessionName, identifier, value } }, { upsert: true });
+				},
+				storeBatch: async (sessionName, entries) => {
+					if (!entries.length) return;
+					const ops = entries.map(([identifier, data]) => {
+						const value = JSON.stringify(data, BufferJSON.replacer);
+						return { updateOne: { filter: { session: sessionName, identifier }, update: { $set: { session: sessionName, identifier, value } }, upsert: true } };
+					});
+					await AuthModel.bulkWrite(ops, { ordered: false });
+				},
+				readData: async (sessionName, identifier) => {
+					const doc = await AuthModel.findOne({ session: sessionName, identifier }).lean();
+					return doc ? JSON.parse(doc.value, BufferJSON.reviver) : null;
+				},
+				removeData: async (sessionName, identifier) => {
+					await AuthModel.deleteOne({ session: sessionName, identifier });
+				},
+				fetchLidDocs: async (sessionName) => AuthModel.find({ session: sessionName, identifier: /^lid-mapping-/ }).lean().exec(),
+				close: () => mongoConn.close().catch(() => {}),
+			};
+			_authBackends.set(cacheKey, backend);
+			return backend;
 		}
 
-		const useSsl = isSslEnabled(sessionPath);
-		const mongoConn = await mongoose
-			.createConnection(sessionPath, {
-				serverSelectionTimeoutMS: 5000,
-				...(useSsl ? { ssl: true, tls: true, tlsAllowInvalidCertificates: false } : {}),
-			})
-			.asPromise();
-
-		const schema = new mongoose.Schema({
-			identifier: { type: String, required: true },
-			session: { type: String, required: true },
-			value: { type: String, required: true },
-		});
-
-		schema.index({ session: 1, identifier: 1 }, { unique: true });
-		const AuthModel = mongoConn.models.BaileysAuth || mongoConn.model("BaileysAuth", schema);
-
-		storeData = async (data, identifier) => {
-			const value = JSON.stringify(data, BufferJSON.replacer);
-			await AuthModel.updateOne({ session: sessionName, identifier }, { $set: { session: sessionName, identifier, value } }, { upsert: true });
-		};
-
-		readData = async (identifier) => {
-			const doc = await AuthModel.findOne({ session: sessionName, identifier });
-			return doc ? JSON.parse(doc.value, BufferJSON.reviver) : null;
-		};
-
-		removeData = async (identifier) => {
-			await AuthModel.deleteOne({ session: sessionName, identifier });
-		};
-	} else if (dialect === "sql") {
-		let executeQuery;
-
-		if (/^mysql:\/\//i.test(sessionPath)) {
+		if (dialect === "mysql") {
 			let mysql;
 			try {
 				mysql = await import("mysql2/promise");
 			} catch {
 				throw new Error("The 'mysql2' module is not installed! Please run: npm install mysql2");
 			}
-			const useSsl = isSslEnabled(sessionPath);
 			const poolConfig =
 				typeof sessionPath === "string"
 					? {
@@ -98,68 +102,113 @@ export const useCustomAuthState = async (sessionPath) => {
 				CREATE TABLE IF NOT EXISTS \`baileys_auth\` (
 					session VARCHAR(40) NOT NULL,
 					identifier VARCHAR(100) NOT NULL,
-					value TEXT DEFAULT NULL,
+					value MEDIUMTEXT DEFAULT NULL,
 					UNIQUE KEY idx_unique (session, identifier)
 				);
 			`);
-			executeQuery = async (query, params) => pool.execute(query, params);
-
-			storeData = async (data, identifier) => {
-				const value = JSON.stringify(data, BufferJSON.replacer);
-				await executeQuery(`INSERT INTO \`baileys_auth\` (session, identifier, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = ?`, [sessionName, identifier, value, value]);
+			const upsertSql = "INSERT INTO `baileys_auth` (session, identifier, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = ?";
+			const backend = {
+				dialect,
+				storeData: async (sessionName, data, identifier) => {
+					const value = JSON.stringify(data, BufferJSON.replacer);
+					await pool.execute(upsertSql, [sessionName, identifier, value, value]);
+				},
+				storeBatch: async (sessionName, entries) => {
+					for (const [identifier, data] of entries) {
+						const value = JSON.stringify(data, BufferJSON.replacer);
+						await pool.execute(upsertSql, [sessionName, identifier, value, value]);
+					}
+				},
+				readData: async (sessionName, identifier) => {
+					const [rows] = await pool.execute("SELECT value FROM `baileys_auth` WHERE session = ? AND identifier = ?", [sessionName, identifier]);
+					return rows.length > 0 ? JSON.parse(rows[0].value, BufferJSON.reviver) : null;
+				},
+				removeData: async (sessionName, identifier) => {
+					await pool.execute("DELETE FROM `baileys_auth` WHERE session = ? AND identifier = ?", [sessionName, identifier]);
+				},
+				fetchLidDocs: async (sessionName) => {
+					const [rows] = await pool.execute("SELECT identifier, value FROM `baileys_auth` WHERE session = ? AND identifier LIKE 'lid-mapping-%'", [sessionName]);
+					return rows;
+				},
+				close: () => pool.end().catch(() => {}),
 			};
-
-			readData = async (identifier) => {
-				const [rows] = await executeQuery(`SELECT value FROM \`baileys_auth\` WHERE session = ? AND identifier = ?`, [sessionName, identifier]);
-				return rows.length > 0 ? JSON.parse(rows[0].value, BufferJSON.reviver) : null;
-			};
-
-			removeData = async (identifier) => {
-				await executeQuery(`DELETE FROM \`baileys_auth\` WHERE session = ? AND identifier = ?`, [sessionName, identifier]);
-			};
-		} else if (/^postgres(ql)?:\/\//i.test(sessionPath)) {
-			let Pool;
-			try {
-				const pg = await import("pg");
-				Pool = pg.Pool;
-			} catch {
-				throw new Error("The 'pg' module is not installed! Please run: npm install pg");
-			}
-			const useSsl = isSslEnabled(sessionPath);
-			const cleanUrl = typeof sessionPath === "string" ? sessionPath.replace(/([?&])sslmode=[^&]+(&|$)/i, "$1").replace(/[?&]$/, "") : sessionPath;
-			const pool = new Pool({
-				connectionString: cleanUrl,
-				...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
-			});
-			await pool.query("SELECT 1");
-			await pool.query(`
-				CREATE TABLE IF NOT EXISTS baileys_auth (
-					session VARCHAR(40) NOT NULL,
-					identifier VARCHAR(100) NOT NULL,
-					value TEXT DEFAULT NULL,
-					UNIQUE (session, identifier)
-				);
-			`);
-
-			storeData = async (data, identifier) => {
-				const value = JSON.stringify(data, BufferJSON.replacer);
-				await pool.query(`INSERT INTO baileys_auth (session, identifier, value) VALUES ($1, $2, $3) ON CONFLICT (session, identifier) DO UPDATE SET value = $3`, [sessionName, identifier, value]);
-			};
-
-			readData = async (identifier) => {
-				const res = await pool.query(`SELECT value FROM baileys_auth WHERE session = $1 AND identifier = $2`, [sessionName, identifier]);
-				return res.rows.length > 0 ? JSON.parse(res.rows[0].value, BufferJSON.reviver) : null;
-			};
-
-			removeData = async (identifier) => {
-				await pool.query(`DELETE FROM baileys_auth WHERE session = $1 AND identifier = $2`, [sessionName, identifier]);
-			};
-		} else {
-			throw new Error("SQL Dialect not fully supported yet in Custom Auth Adapter");
+			_authBackends.set(cacheKey, backend);
+			return backend;
 		}
+
+		let Pool;
+		try {
+			const pg = await import("pg");
+			Pool = pg.Pool;
+		} catch {
+			throw new Error("The 'pg' module is not installed! Please run: npm install pg");
+		}
+		const cleanUrl = typeof sessionPath === "string" ? sessionPath.replace(/([?&])sslmode=[^&]+(&|$)/i, "$1").replace(/[?&]$/, "") : sessionPath;
+		const pool = new Pool({
+			connectionString: cleanUrl,
+			connectionTimeoutMillis: 3000,
+			...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+		});
+		await pool.query("SELECT 1");
+		await pool.query(`
+			CREATE TABLE IF NOT EXISTS baileys_auth (
+				session VARCHAR(40) NOT NULL,
+				identifier VARCHAR(100) NOT NULL,
+				value TEXT DEFAULT NULL,
+				UNIQUE (session, identifier)
+			);
+		`);
+		const upsertSql = "INSERT INTO baileys_auth (session, identifier, value) VALUES ($1, $2, $3) ON CONFLICT (session, identifier) DO UPDATE SET value = $3";
+		const backend = {
+			dialect,
+			storeData: async (sessionName, data, identifier) => {
+				const value = JSON.stringify(data, BufferJSON.replacer);
+				await pool.query(upsertSql, [sessionName, identifier, value]);
+			},
+			storeBatch: async (sessionName, entries) => {
+				for (const [identifier, data] of entries) {
+					const value = JSON.stringify(data, BufferJSON.replacer);
+					await pool.query(upsertSql, [sessionName, identifier, value]);
+				}
+			},
+			readData: async (sessionName, identifier) => {
+				const res = await pool.query("SELECT value FROM baileys_auth WHERE session = $1 AND identifier = $2", [sessionName, identifier]);
+				return res.rows.length > 0 ? JSON.parse(res.rows[0].value, BufferJSON.reviver) : null;
+			},
+			removeData: async (sessionName, identifier) => {
+				await pool.query("DELETE FROM baileys_auth WHERE session = $1 AND identifier = $2", [sessionName, identifier]);
+			},
+			fetchLidDocs: async (sessionName) => {
+				const res = await pool.query("SELECT identifier, value FROM baileys_auth WHERE session = $1 AND identifier LIKE 'lid-mapping-%'", [sessionName]);
+				return res.rows;
+			},
+			close: () => pool.end().catch(() => {}),
+		};
+		_authBackends.set(cacheKey, backend);
+		return backend;
+	})().finally(() => _authBackendPending.delete(cacheKey));
+
+	_authBackendPending.set(cacheKey, initPromise);
+	return initPromise;
+};
+
+export const closeAuthConnections = async () => {
+	const backends = [..._authBackends.values()];
+	_authBackends.clear();
+	await Promise.all(backends.map((b) => b.close?.().catch(() => {})));
+};
+
+export const useCustomAuthState = async (sessionPath) => {
+	const dialect = detectDialect(sessionPath);
+	if (dialect === "local") {
+		const folder = sessionPath === "database.json" || !sessionPath ? "nazedev" : sessionPath;
+		const { useMultiFileAuthState } = await import("baileys");
+		return await useMultiFileAuthState(folder);
 	}
 
-	const creds = (await readData("creds")) || initAuthCreds();
+	const sessionName = getSessionName(sessionPath);
+	const backend = await getAuthBackend(sessionPath);
+	const creds = (await backend.readData(sessionName, "creds")) || initAuthCreds();
 	const keyCache = new Map();
 	let writeQueue = Promise.resolve();
 	const MAX_CACHE_SIZE = global?.database?.options?.maxCacheSize || 10000;
@@ -192,7 +241,7 @@ export const useCustomAuthState = async (sessionPath) => {
 							const key = `${type}-${id}`;
 							let value = cacheGet(key);
 							if (value === undefined) {
-								value = await readData(key);
+								value = await backend.readData(sessionName, key);
 								if (value) cacheSet(key, value);
 							}
 							if (type === "app-state-sync-key" && value) {
@@ -211,10 +260,10 @@ export const useCustomAuthState = async (sessionPath) => {
 							const key = `${category}-${id}`;
 							if (value) {
 								cacheSet(key, value);
-								tasks.push(() => storeData(value, key));
+								tasks.push(() => backend.storeData(sessionName, value, key));
 							} else {
 								keyCache.delete(key);
-								tasks.push(() => removeData(key));
+								tasks.push(() => backend.removeData(sessionName, key));
 							}
 						}
 					}
@@ -226,276 +275,78 @@ export const useCustomAuthState = async (sessionPath) => {
 			},
 		},
 		saveCreds: () => {
-			writeQueue = writeQueue.then(() => storeData(creds, "creds")).catch(() => {});
+			writeQueue = writeQueue.then(() => backend.storeData(sessionName, creds, "creds")).catch(() => {});
 			return writeQueue;
 		},
 	};
 };
 
-/**
- * fetchSessionLidMappings
- * Retrieves persisted lid-mapping pairs from MongoDB, MySQL, Postgres, or Local folder
- */
 export const fetchSessionLidMappings = async (sessionPath) => {
 	const pairs = [];
 	try {
-		if (!sessionPath) return pairs;
-
-		let dialect = "local";
-		if (/^mongodb(\+srv)?:\/\//i.test(sessionPath)) {
-			dialect = "mongodb";
-		} else if (/^(mysql|postgres|postgresql)(\+srv)?:\/\//i.test(sessionPath)) {
-			dialect = "sql";
-		}
-
-		const crypto = await import("node:crypto");
-		const sessionName = "nazedev_" + crypto.createHash("md5").update(String(sessionPath)).digest("hex").slice(0, 8);
-
-		if (dialect === "mongodb") {
-			let mongoose;
+		if (!sessionPath || detectDialect(sessionPath) === "local") return pairs;
+		const sessionName = getSessionName(sessionPath);
+		const backend = await getAuthBackend(sessionPath);
+		const rows = await backend.fetchLidDocs(sessionName);
+		for (const row of rows) {
 			try {
-				const mod = await import("mongoose");
-				mongoose = mod.default || mod;
-			} catch {
-				return pairs;
-			}
-			const useSsl = isSslEnabled(sessionPath);
-			const mongoConn = await mongoose
-				.createConnection(sessionPath, {
-					serverSelectionTimeoutMS: 3000,
-					...(useSsl ? { ssl: true, tls: true, tlsAllowInvalidCertificates: false } : {}),
-				})
-				.asPromise();
-
-			const schema = new mongoose.Schema({
-				identifier: { type: String, required: true },
-				session: { type: String, required: true },
-				value: { type: String, required: true },
-			});
-			const AuthModel = mongoConn.models.BaileysAuth || mongoConn.model("BaileysAuth", schema);
-			let docs = [];
-			try {
-				docs = await AuthModel.find({ session: sessionName, identifier: /^lid-mapping-/ })
-					.lean()
-					.exec();
-			} finally {
-				await mongoConn.close().catch(() => {});
-			}
-
-			for (const doc of docs) {
-				try {
-					const val = JSON.parse(doc.value, BufferJSON.reviver);
-					if (doc.identifier.endsWith("_reverse")) {
-						const lid = doc.identifier.slice("lid-mapping-".length, -"_reverse".length);
-						if (lid && val) pairs.push({ lid, pn: val });
-					} else {
-						const pn = doc.identifier.slice("lid-mapping-".length);
-						if (pn && val) pairs.push({ lid: val, pn });
-					}
-				} catch {}
-			}
-		} else if (dialect === "sql") {
-			if (/^mysql:\/\//i.test(sessionPath)) {
-				let mysql;
-				try {
-					mysql = await import("mysql2/promise");
-				} catch {
-					return pairs;
+				const val = JSON.parse(row.value, BufferJSON.reviver);
+				if (row.identifier.endsWith("_reverse")) {
+					const lid = row.identifier.slice("lid-mapping-".length, -"_reverse".length);
+					if (lid && val) pairs.push({ lid, pn: val });
+				} else {
+					const pn = row.identifier.slice("lid-mapping-".length);
+					if (pn && val) pairs.push({ lid: val, pn });
 				}
-				const useSsl = isSslEnabled(sessionPath);
-				const poolConfig =
-					typeof sessionPath === "string"
-						? {
-								uri: sessionPath,
-								connectTimeout: 3000,
-								...(useSsl ? { ssl: { minVersion: "TLSv1.2", rejectUnauthorized: true } } : {}),
-							}
-						: sessionPath;
-				const pool = mysql.createPool(poolConfig);
-				try {
-					const [rows] = await pool.execute("SELECT identifier, value FROM `baileys_auth` WHERE session = ? AND identifier LIKE 'lid-mapping-%'", [sessionName]);
-					for (const row of rows) {
-						try {
-							const val = JSON.parse(row.value, BufferJSON.reviver);
-							if (row.identifier.endsWith("_reverse")) {
-								const lid = row.identifier.slice("lid-mapping-".length, -"_reverse".length);
-								if (lid && val) pairs.push({ lid, pn: val });
-							} else {
-								const pn = row.identifier.slice("lid-mapping-".length);
-								if (pn && val) pairs.push({ lid: val, pn });
-							}
-						} catch {}
-					}
-				} finally {
-					await pool.end().catch(() => {});
-				}
-			} else if (/^postgres(ql)?:\/\//i.test(sessionPath)) {
-				let Pool;
-				try {
-					const pg = await import("pg");
-					Pool = pg.Pool;
-				} catch {
-					return pairs;
-				}
-				const useSsl = isSslEnabled(sessionPath);
-				const cleanUrl = typeof sessionPath === "string" ? sessionPath.replace(/([?&])sslmode=[^&]+(&|$)/i, "$1").replace(/[?&]$/, "") : sessionPath;
-				const pool = new Pool({
-					connectionString: cleanUrl,
-					connectionTimeoutMillis: 3000,
-					...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
-				});
-				try {
-					const res = await pool.query("SELECT identifier, value FROM baileys_auth WHERE session = $1 AND identifier LIKE 'lid-mapping-%'", [sessionName]);
-					for (const row of res.rows) {
-						try {
-							const val = JSON.parse(row.value, BufferJSON.reviver);
-							if (row.identifier.endsWith("_reverse")) {
-								const lid = row.identifier.slice("lid-mapping-".length, -"_reverse".length);
-								if (lid && val) pairs.push({ lid, pn: val });
-							} else {
-								const pn = row.identifier.slice("lid-mapping-".length);
-								if (pn && val) pairs.push({ lid: val, pn });
-							}
-						} catch {}
-					}
-				} finally {
-					await pool.end().catch(() => {});
-				}
-			}
+			} catch {}
 		}
 	} catch {}
 	return pairs;
 };
 
-/**
- * saveLidMapping
- * Persists a single LID↔PN pair to the active session storage backend.
- *
- * Local  : writes ./session/lid-mapping-{pn}.json (value=lid)
- *          and     ./session/lid-mapping-{pn}_reverse.json (value=pn)
- * Remote : upserts two rows into the baileys_auth table with
- *          identifiers  "lid-mapping-{pn}"  and  "lid-mapping-{pn}_reverse"
- *
- * Fails silently — never throws, never blocks startup.
- */
-export const saveLidMapping = async (sessionPath, lid, pn) => {
-	if (!sessionPath || !lid || !pn) return;
+const normalizeLidPairEntries = (items) => {
+	const entries = [];
+	for (const { lid, pn } of items) {
+		if (!lid || !pn) continue;
+		const lidUser = String(lid)
+			.split("@")[0]
+			.replace(/[^0-9]/g, "");
+		const pnUser = String(pn)
+			.split("@")[0]
+			.replace(/[^0-9]/g, "");
+		if (!lidUser || !pnUser || lidUser === pnUser) continue;
+		entries.push([`lid-mapping-${pnUser}`, `${lidUser}@lid`]);
+		entries.push([`lid-mapping-${lidUser}_reverse`, `${pnUser}@s.whatsapp.net`]);
+	}
+	return entries;
+};
 
-	const lidUser = String(lid)
-		.split("@")[0]
-		.replace(/[^0-9]/g, "");
-	const pnUser = String(pn)
-		.split("@")[0]
-		.replace(/[^0-9]/g, "");
-	if (!lidUser || !pnUser || lidUser === pnUser) return;
+export const saveLidMappings = async (sessionPath, items = []) => {
+	if (!sessionPath || !Array.isArray(items) || items.length === 0) return;
+	const entries = normalizeLidPairEntries(items);
+	if (!entries.length) return;
 
-	const lidJid = lidUser + "@lid";
-	const pnJid = pnUser + "@s.whatsapp.net";
-
-	let dialect = "local";
-	if (/^mongodb(\+srv)?:\/\//i.test(sessionPath)) dialect = "mongodb";
-	else if (/^(mysql|postgres|postgresql)(\+srv)?:\/\//i.test(sessionPath)) dialect = "sql";
-
-	const crypto = await import("node:crypto");
-	const sessionName = "nazedev_" + crypto.createHash("md5").update(String(sessionPath)).digest("hex").slice(0, 8);
-
-	const serialize = (v) => JSON.stringify(v, BufferJSON.replacer);
-
-	if (dialect === "local") {
+	if (detectDialect(sessionPath) === "local") {
 		try {
 			const folder = sessionPath === "database.json" || !sessionPath ? "nazedev" : sessionPath;
 			await fs.promises.mkdir(folder, { recursive: true });
-			await fs.promises.writeFile(path.join(folder, `lid-mapping-${pnUser}.json`), serialize(lidJid), "utf-8");
-			await fs.promises.writeFile(path.join(folder, `lid-mapping-${pnUser}_reverse.json`), serialize(pnJid), "utf-8");
-		} catch {
-			/* silent */
-		}
+			for (const [identifier, val] of entries) {
+				await fs.promises.writeFile(path.join(folder, `${identifier}.json`), JSON.stringify(val, BufferJSON.replacer), "utf-8");
+			}
+		} catch {}
 		return;
 	}
 
-	if (dialect === "mongodb") {
-		let mongoose;
-		try {
-			const mod = await import("mongoose");
-			mongoose = mod.default || mod;
-		} catch {
-			return;
-		}
-		const useSsl = isSslEnabled(sessionPath);
-		let mongoConn;
-		try {
-			mongoConn = await mongoose
-				.createConnection(sessionPath, {
-					serverSelectionTimeoutMS: 3000,
-					...(useSsl ? { ssl: true, tls: true, tlsAllowInvalidCertificates: false } : {}),
-				})
-				.asPromise();
+	try {
+		const sessionName = getSessionName(sessionPath);
+		const backend = await getAuthBackend(sessionPath);
+		await backend.storeBatch(sessionName, entries);
+	} catch {}
+};
 
-			const schema = new mongoose.Schema({
-				identifier: { type: String, required: true },
-				session: { type: String, required: true },
-				value: { type: String, required: true },
-			});
-			schema.index({ session: 1, identifier: 1 }, { unique: true });
-			const AuthModel = mongoConn.models.BaileysAuth || mongoConn.model("BaileysAuth", schema);
-
-			await Promise.all([
-				AuthModel.updateOne({ session: sessionName, identifier: `lid-mapping-${pnUser}` }, { $set: { session: sessionName, identifier: `lid-mapping-${pnUser}`, value: serialize(lidJid) } }, { upsert: true }),
-				AuthModel.updateOne({ session: sessionName, identifier: `lid-mapping-${pnUser}_reverse` }, { $set: { session: sessionName, identifier: `lid-mapping-${pnUser}_reverse`, value: serialize(pnJid) } }, { upsert: true }),
-			]);
-		} catch {
-			/* silent */
-		} finally {
-			await mongoConn?.close().catch(() => {});
-		}
-		return;
-	}
-
-	if (dialect === "sql") {
-		if (/^mysql:\/\//i.test(sessionPath)) {
-			let mysql;
-			try {
-				mysql = await import("mysql2/promise");
-			} catch {
-				return;
-			}
-			const useSsl = isSslEnabled(sessionPath);
-			const pool = mysql.createPool(typeof sessionPath === "string" ? { uri: sessionPath, connectTimeout: 3000, ...(useSsl ? { ssl: { minVersion: "TLSv1.2", rejectUnauthorized: true } } : {}) } : sessionPath);
-			try {
-				const upsert = "INSERT INTO `baileys_auth` (session, identifier, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = ?";
-				await pool.execute(upsert, [sessionName, `lid-mapping-${pnUser}`, serialize(lidJid), serialize(lidJid)]);
-				await pool.execute(upsert, [sessionName, `lid-mapping-${pnUser}_reverse`, serialize(pnJid), serialize(pnJid)]);
-			} catch {
-				/* silent */
-			} finally {
-				await pool.end().catch(() => {});
-			}
-		} else if (/^postgres(ql)?:\/\//i.test(sessionPath)) {
-			let Pool;
-			try {
-				const pg = await import("pg");
-				Pool = pg.Pool;
-			} catch {
-				return;
-			}
-			const useSsl = isSslEnabled(sessionPath);
-			const cleanUrl = typeof sessionPath === "string" ? sessionPath.replace(/([?&])sslmode=[^&]+(&|$)/i, "$1").replace(/[?&]$/, "") : sessionPath;
-			const pool = new Pool({
-				connectionString: cleanUrl,
-				connectionTimeoutMillis: 3000,
-				...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
-			});
-			try {
-				const upsert = "INSERT INTO baileys_auth (session, identifier, value) VALUES ($1, $2, $3) ON CONFLICT (session, identifier) DO UPDATE SET value = $3";
-				await pool.query(upsert, [sessionName, `lid-mapping-${pnUser}`, serialize(lidJid)]);
-				await pool.query(upsert, [sessionName, `lid-mapping-${pnUser}_reverse`, serialize(pnJid)]);
-			} catch {
-				/* silent */
-			} finally {
-				await pool.end().catch(() => {});
-			}
-		}
-	}
+export const saveLidMapping = async (sessionPath, lid, pn) => {
+	if (!sessionPath || !lid || !pn) return;
+	await saveLidMappings(sessionPath, [{ lid, pn }]);
 };
 
 const isValidGroupMetadata = (metadata) => Boolean(metadata && Array.isArray(metadata.participants) && metadata.participants.length > 0);
