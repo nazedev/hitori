@@ -30,9 +30,14 @@ const BANNER_ART = `
  ██║  ██║██║   ██║   ╚██████╔╝██║  ██║██║
  ╚═╝  ╚═╝╚═╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝╚═╝`;
 
+export function clearScreen() {
+	if (process.stdout.isTTY) {
+		process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
+	}
+}
+
 export function showBanner() {
-	console.clear();
-	console.log("");
+	clearScreen();
 
 	let version = "1.0.0";
 	let baileysVersion = "latest";
@@ -58,34 +63,35 @@ export function showBanner() {
 	const cpu = os.cpus()[0]?.model.trim() || "unknown";
 	const dateTime = new Date().toLocaleString("en-US", { timeZone: "Asia/Jakarta", hour12: false });
 
-	const artLines = BANNER_ART.split("\n");
-
-	for (const line of artLines) {
-		if (line) console.log(theme.primary(line));
+	const lines = [""];
+	for (const line of BANNER_ART.split("\n")) {
+		if (line) lines.push(theme.primary(line));
 	}
 
-	console.log();
-	console.log(`  ${theme.accent(user)}@${theme.accent(host)}`);
-	console.log(theme.muted("  " + "─".repeat(user.length + host.length + 1)));
-	console.log(`  ${theme.primary("OS".padEnd(14))} ${theme.muted(":")} ${platform} ${os.release()}`);
-	console.log(`  ${theme.primary("Uptime".padEnd(14))} ${theme.muted(":")} ${uptime}`);
-	console.log(`  ${theme.primary("Shell".padEnd(14))} ${theme.muted(":")} ${shell}`);
-	console.log(`  ${theme.primary("CPU".padEnd(14))} ${theme.muted(":")} ${cpu}`);
-	console.log(`  ${theme.primary("Memory".padEnd(14))} ${theme.muted(":")} ${memUsed} / ${memTotal}`);
-	console.log(`  ${theme.primary("Script Version".padEnd(14))} ${theme.muted(":")} v${version}`);
-	console.log(`  ${theme.primary("Node.js".padEnd(14))} ${theme.muted(":")} ${process.version}`);
-	console.log(`  ${theme.primary("Baileys".padEnd(14))} ${theme.muted(":")} ${baileysVersion.replace("^", "v")}`);
-	console.log(`  ${theme.primary("Date & Time".padEnd(14))} ${theme.muted(":")} ${dateTime}`);
-
-	console.log(
+	lines.push(
+		"",
+		`  ${theme.accent(user)}@${theme.accent(host)}`,
+		theme.muted("  " + "─".repeat(user.length + host.length + 1)),
+		`  ${theme.primary("OS".padEnd(14))} ${theme.muted(":")} ${platform} ${os.release()}`,
+		`  ${theme.primary("Uptime".padEnd(14))} ${theme.muted(":")} ${uptime}`,
+		`  ${theme.primary("Shell".padEnd(14))} ${theme.muted(":")} ${shell}`,
+		`  ${theme.primary("CPU".padEnd(14))} ${theme.muted(":")} ${cpu}`,
+		`  ${theme.primary("Memory".padEnd(14))} ${theme.muted(":")} ${memUsed} / ${memTotal}`,
+		`  ${theme.primary("Script Version".padEnd(14))} ${theme.muted(":")} v${version}`,
+		`  ${theme.primary("Node.js".padEnd(14))} ${theme.muted(":")} ${process.version}`,
+		`  ${theme.primary("Baileys".padEnd(14))} ${theme.muted(":")} ${baileysVersion.replace("^", "v")}`,
+		`  ${theme.primary("Date & Time".padEnd(14))} ${theme.muted(":")} ${dateTime}`,
 		boxen(`${theme.accent("WhatsApp Bot")}  ${theme.muted("•")}  ${theme.bold("CLI Manager")}`, {
 			padding: { left: 2, right: 2, top: 0, bottom: 0 },
 			borderStyle: "round",
 			borderColor: "cyan",
 			margin: { top: 1, bottom: 0, left: 1, right: 0 },
 		}),
+		`  ${theme.warning("⚠")}  ${theme.dim("Unofficial API • Use at your own risk • Zero liability for account sanctions or data loss")}`,
+		"",
 	);
-	console.log(`  ${theme.warning("⚠")}  ${theme.dim("Unofficial API • Use at your own risk • Zero liability for account sanctions or data loss")}\n`);
+
+	process.stdout.write(lines.join("\n") + "\n");
 }
 
 export function sectionHeader(title) {
