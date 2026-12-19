@@ -181,6 +181,7 @@ async function startBot({ pauseOnExit = false, extraArgs = [] } = {}) {
 		const child = spawn(process.execPath, [startFile, ...extraArgs], {
 			cwd: __dirname,
 			stdio: "inherit",
+			env: { ...process.env, HITORI_CLI_BANNER: "1" },
 		});
 
 		child.on("exit", (code) => {
