@@ -545,7 +545,22 @@ async function startNazeBot() {
 			if (sock.user?.lid && sock.user?.id) {
 				updateLidMapping({ lid: sock.user.lid, pn: sock.user.id });
 			}
+			sock.groupFetchAllParticipating?.()
+				.then((groups) => {
+					if (!groups || !global.store) return;
+					global.store.groupMetadata ??= {};
+					for (const [jid, meta] of Object.entries(groups)) {
+						const prevLabels = global.store.groupMetadata[jid]?.memberLabels;
+						global.store.groupMetadata[jid] = prevLabels ? { ...meta, memberLabels: prevLabels } : meta;
+						updateLidMapping(meta);
+					}
+				})
+				.catch(() => {});
 			let botNumber = await sock.decodeJid(sock.user.id);
+			if (typeof global.db?.set?.[botNumber]?.public === "boolean") {
+				sock.public = global.db.set[botNumber].public;
+			}
+			global._dashboardRegister?.();
 			if (global.db?.set?.[botNumber] && !global.db?.set?.[botNumber]?.join) {
 				if (global.my.ch.length > 0 && global.my.ch.includes("@newsletter")) {
 					if (global.my.ch) await sock.newsletterMsg(global.my.ch, { type: "follow" }).catch((e) => {});
@@ -633,10 +648,8 @@ async function startNazeBot() {
 
 	sock.ev.on("groups.update", (update) => {
 		for (const n of update) {
-			if (global.store?.groupMetadata) {
-				if (global.store.groupMetadata[n.id]) {
-					Object.assign(global.store.groupMetadata[n.id], n);
-				} else global.store.groupMetadata[n.id] = n;
+			if (global.store?.groupMetadata?.[n.id]) {
+				Object.assign(global.store.groupMetadata[n.id], n);
 			}
 			updateLidMapping(n);
 		}
@@ -751,8 +764,8 @@ async function startNazeBot() {
 			for (const [sholat, waktu] of Object.entries(global.jadwalSholat)) {
 				if (jamSholat === waktu && global.waktusholat[sholat] !== hariIni) {
 					global.waktusholat[sholat] = hariIni;
-					for (const [idnya, settings] of Object.entries(global.db.groups)) {
-						if (settings.waktusholat) {
+					for (const [idnya, settings] of Object.entries(global.db?.groups || {})) {
+						if (settings?.waktusholat) {
 							await currentSock
 								.sendMessage(
 									idnya,
@@ -829,4 +842,7 @@ process.on("SIGINT", () => {
 });
 process.on("SIGTERM", () => {
 	cleanup("SIGTERM").catch(() => process.exit(1));
+});
+process.on("message", (msg) => {
+	if (msg === "shutdown") cleanup("IPC_SHUTDOWN").catch(() => process.exit(1));
 });
