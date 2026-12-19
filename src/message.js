@@ -405,17 +405,22 @@ async function resolveUsername(sock, username) {
 // [WATCHER]
 let sockHandler = null;
 let _reloadTimer = null;
+let _reloadResolvers = [];
 
-const reloadHandler = async () => {
+const reloadHandler = () => {
 	if (_reloadTimer) clearTimeout(_reloadTimer);
 	return new Promise((resolve) => {
+		_reloadResolvers.push(resolve);
 		_reloadTimer = setTimeout(async () => {
+			_reloadTimer = null;
 			try {
 				sockHandler = (await import(`../handler.js?update=${Date.now()}`)).default;
 			} catch (err) {
 				console.error(chalk.redBright(`[ERROR] ${err}`));
 			}
-			resolve(sockHandler);
+			const waiters = _reloadResolvers;
+			_reloadResolvers = [];
+			for (const done of waiters) done(sockHandler);
 		}, 300);
 	});
 };
@@ -437,19 +442,66 @@ watcher.on("change", async (filePath) => {
 });
 
 // [GROUP]
+const extractParticipantJids = (items = []) => {
+	const set = new Set();
+	for (const item of items) {
+		if (typeof item === "string") {
+			if (item) set.add(jidNormalizedUser(item));
+		} else if (item && typeof item === "object") {
+			for (const raw of [item.id, item.phoneNumber, item.pn, item.lid]) {
+				if (raw) set.add(jidNormalizedUser(raw));
+			}
+		}
+	}
+	return set;
+};
+
+const hasValidParticipants = (meta) => Boolean(meta && Array.isArray(meta.participants) && meta.participants.length > 0);
+
+const _groupMetaInFlight = new Map();
+const fetchGroupMetaSafe = (sock, chatId) => {
+	const key = `${sock.user?.id || "main"}|${chatId}`;
+	if (_groupMetaInFlight.has(key)) return _groupMetaInFlight.get(key);
+	const p = sock
+		.groupMetadata(chatId)
+		.catch(() => null)
+		.finally(() => _groupMetaInFlight.delete(key));
+	_groupMetaInFlight.set(key, p);
+	return p;
+};
+
 async function GroupParticipantsUpdate(sock, update, store) {
 	try {
 		const { id, participants, author, action } = update;
-		const updateAdminStatus = (targetParticipants, metadataParticipants, status) => {
-			for (const participant of metadataParticipants) {
-				if (targetParticipants.includes(jidNormalizedUser(participant.id)) || targetParticipants.includes(jidNormalizedUser(participant.phoneNumber))) {
+		if (!store?.groupMetadata?.[id]) return;
+
+		updateLidMapping(participants);
+		const metadata = store.groupMetadata[id];
+		const targetJids = extractParticipantJids(participants);
+		const updateAdminStatus = (targetSet, metadataParticipants, status) => {
+			let matched = false;
+			for (const participant of metadataParticipants || []) {
+				const keys = [participant.id, participant.phoneNumber, participant.lid].filter(Boolean).map((j) => jidNormalizedUser(j));
+				if (keys.some((k) => targetSet.has(k))) {
 					participant.admin = status;
+					matched = true;
 				}
 			}
+			return matched;
 		};
-		if (!global.db?.groups?.[id] || !store?.groupMetadata?.[id]) return;
+		const refreshMetadata = () => {
+			clearTimeout(groupMetadataTimers[id]);
+			groupMetadataTimers[id] = setTimeout(async () => {
+				const fetched = await sock.groupMetadata(id).catch(() => null);
+				if (hasValidParticipants(fetched)) {
+					const prevLabels = store.groupMetadata[id]?.memberLabels;
+					store.groupMetadata[id] = prevLabels ? { ...fetched, memberLabels: prevLabels } : fetched;
+					updateLidMapping(fetched.participants);
+				}
+				delete groupMetadataTimers[id];
+			}, 3000);
+		};
 
-		const metadata = store.groupMetadata[id];
 		const jids = participants.map((n) => (typeof n === "string" ? n : n?.phoneNumber || n?.id || ""));
 		const displayJids = participants.map((n) => {
 			const raw = typeof n === "string" ? n : n?.phoneNumber || n?.id || "";
@@ -473,30 +525,29 @@ async function GroupParticipantsUpdate(sock, update, store) {
 
 		let messageText;
 		if (action === "add") {
-			if (global.db.groups[id]?.welcome) messageText = global.db.groups[id]?.text?.setwelcome || `Welcome to ${metadata.subject}\n@`;
-			const hasMissingParticipant = jids.some((jid) => !metadata.participants.find((a) => a.id == jidNormalizedUser(jid)));
-			if (hasMissingParticipant) {
-				clearTimeout(groupMetadataTimers[id]);
-				groupMetadataTimers[id] = setTimeout(async () => {
-					store.groupMetadata[id] = await sock.groupMetadata(id).catch(() => ({ ...store.groupMetadata[id] }));
-					if (store.groupMetadata[id]?.participants) updateLidMapping(store.groupMetadata[id].participants);
-					delete groupMetadataTimers[id];
-				}, 5000);
-			}
+			if (global.db?.groups?.[id]?.welcome) messageText = global.db.groups[id]?.text?.setwelcome || `Welcome to ${metadata.subject}\n@`;
+			const existing = extractParticipantJids(metadata.participants);
+			const hasMissingParticipant = [...targetJids].some((jid) => !existing.has(jid));
+			if (hasMissingParticipant) refreshMetadata();
 		} else if (action === "remove") {
-			if (global.db.groups[id]?.leave) messageText = global.db.groups[id]?.text?.setleave || `@\nLeaving From ${metadata.subject}`;
-			if (jids.some((jid) => jidNormalizedUser(sock.user.lid) == jidNormalizedUser(jid) || jidNormalizedUser(sock.user.id) == jidNormalizedUser(jid))) {
+			if (global.db?.groups?.[id]?.leave) messageText = global.db.groups[id]?.text?.setleave || `@\nLeaving From ${metadata.subject}`;
+			const botJids = [sock.user?.lid, sock.user?.id].filter(Boolean).map((j) => jidNormalizedUser(j));
+			if (botJids.some((j) => targetJids.has(j))) {
 				delete store.messages[id];
 				delete store.presences[id];
 				delete store.groupMetadata[id];
+			} else if (metadata?.participants) {
+				metadata.participants = metadata.participants.filter((p) => {
+					const keys = [p.id, p.phoneNumber, p.lid].filter(Boolean).map((j) => jidNormalizedUser(j));
+					return !keys.some((k) => targetJids.has(k));
+				});
 			}
-			if (metadata) metadata.participants = metadata.participants.filter((p) => !participants.includes(metadata.addressingMode === "lid" ? jidNormalizedUser(p.id) : jidNormalizedUser(p.phoneNumber)));
 		} else if (action === "promote") {
-			if (global.db.groups[id]?.promote) messageText = global.db.groups[id]?.text?.setpromote || `@\nPromote From ${metadata.subject}\nBy @admin`;
-			updateAdminStatus(participants, metadata.participants, "admin");
+			if (global.db?.groups?.[id]?.promote) messageText = global.db.groups[id]?.text?.setpromote || `@\nPromote From ${metadata.subject}\nBy @admin`;
+			if (!updateAdminStatus(targetJids, metadata.participants, "admin")) refreshMetadata();
 		} else if (action === "demote") {
-			if (global.db.groups[id]?.demote) messageText = global.db.groups[id]?.text?.setdemote || `@\nDemote From ${metadata.subject}\nBy @admin`;
-			updateAdminStatus(participants, metadata.participants, null);
+			if (global.db?.groups?.[id]?.demote) messageText = global.db.groups[id]?.text?.setdemote || `@\nDemote From ${metadata.subject}\nBy @admin`;
+			if (!updateAdminStatus(targetJids, metadata.participants, null)) refreshMetadata();
 		}
 
 		if (messageText && sock.public) {
@@ -541,7 +592,11 @@ async function MessagesUpsert(sock, message, store) {
 		const upsertType = message.type || "notify";
 		const botNumber = sock.user?.id ? (sock.decodeJid ? await sock.decodeJid(sock.user.id) : sock.user.id) : "";
 		if (!store.groupMetadata || Object.keys(store.groupMetadata).length === 0) {
-			store.groupMetadata ??= await sock.groupFetchAllParticipating?.().catch(() => ({}));
+			const fetched = await sock.groupFetchAllParticipating?.().catch(() => null);
+			if (fetched && Object.keys(fetched).length > 0) {
+				store.groupMetadata = fetched;
+				for (const g of Object.values(fetched)) updateLidMapping(g);
+			}
 		}
 		for (const msg of message.messages) {
 			try {
@@ -609,30 +664,27 @@ async function MessagesUpsert(sock, message, store) {
 				const isMemberLabelChange = rawProto?.type === proto.Message?.ProtocolMessage?.Type?.GROUP_MEMBER_LABEL_CHANGE || rawProto?.type === "GROUP_MEMBER_LABEL_CHANGE" || !!rawProto?.memberLabel;
 				if (isMemberLabelChange) {
 					const memberLabelBase = memberLabelSerialize(msg);
-					if (memberLabelBase?.groupJid) {
-						const storesToUpdate = [store, global.store].filter(Boolean);
-						for (const s of storesToUpdate) {
-							s.groupMetadata ??= {};
-							const gm = (s.groupMetadata[memberLabelBase.groupJid] ??= { id: memberLabelBase.groupJid, participants: [] });
-							gm.memberLabels ??= {};
-							if (memberLabelBase.authorLid) {
-								if (memberLabelBase.label) gm.memberLabels[memberLabelBase.authorLid] = memberLabelBase.label;
-								else delete gm.memberLabels[memberLabelBase.authorLid];
-							}
-							if (memberLabelBase.authorPn) {
-								if (memberLabelBase.label) gm.memberLabels[memberLabelBase.authorPn] = memberLabelBase.label;
-								else delete gm.memberLabels[memberLabelBase.authorPn];
-							}
-							if (Array.isArray(gm.participants)) {
-								const p = gm.participants.find(
-									(x) =>
-										(memberLabelBase.authorLid && (x.id === memberLabelBase.authorLid || areJidsSameUser(x.id, memberLabelBase.authorLid))) ||
-										(memberLabelBase.authorPn && (x.phoneNumber === memberLabelBase.authorPn || x.id === memberLabelBase.authorPn || areJidsSameUser(x.id, memberLabelBase.authorPn))),
-								);
-								if (p) {
-									p.label = memberLabelBase.label || null;
-									p.labelTimestamp = memberLabelBase.timestamp;
-								}
+					if (memberLabelBase?.groupJid && store) {
+						store.groupMetadata ??= {};
+						const gm = (store.groupMetadata[memberLabelBase.groupJid] ??= { id: memberLabelBase.groupJid, participants: [] });
+						gm.memberLabels ??= {};
+						if (memberLabelBase.authorLid) {
+							if (memberLabelBase.label) gm.memberLabels[memberLabelBase.authorLid] = memberLabelBase.label;
+							else delete gm.memberLabels[memberLabelBase.authorLid];
+						}
+						if (memberLabelBase.authorPn) {
+							if (memberLabelBase.label) gm.memberLabels[memberLabelBase.authorPn] = memberLabelBase.label;
+							else delete gm.memberLabels[memberLabelBase.authorPn];
+						}
+						if (Array.isArray(gm.participants)) {
+							const p = gm.participants.find(
+								(x) =>
+									(memberLabelBase.authorLid && (x.id === memberLabelBase.authorLid || areJidsSameUser(x.id, memberLabelBase.authorLid))) ||
+									(memberLabelBase.authorPn && (x.phoneNumber === memberLabelBase.authorPn || x.id === memberLabelBase.authorPn || areJidsSameUser(x.id, memberLabelBase.authorPn))),
+							);
+							if (p) {
+								p.label = memberLabelBase.label || null;
+								p.labelTimestamp = memberLabelBase.timestamp;
 							}
 						}
 					}
@@ -688,11 +740,14 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 	sock.updateLidMapping = updateLidMapping;
 	sock.resolveUsername = (username) => resolveUsername(sock, username);
 
-	_currentSessionPath = sessionPath;
+	sock._sessionPath = sessionPath;
+	if (!_currentSessionPath || !String(sessionPath).includes("clonebot")) {
+		_currentSessionPath = sessionPath;
+	}
 	loadSessionLidMappings(sessionPath).catch(() => {});
 
 	if (sock.user?.lid && sock.user?.id) {
-		registerLidPair(sock.user.lid, sock.user.id);
+		registerLidPair(sock.user.lid, sock.user.id, sock._sessionPath);
 	}
 	if (store?.groupMetadata) {
 		for (const g of Object.values(store.groupMetadata)) updateLidMapping(g);
@@ -1623,22 +1678,30 @@ async function Serialize(sock, msg, store) {
 		m.chat = m.key.remoteJidAlt || m.key.remoteJid;
 		m.fromMe = m.key.fromMe;
 		m.isGroup = m.chat.endsWith("@g.us");
-		if (m.key.participant && m.key.participantAlt) registerLidPair(m.key.participant, m.key.participantAlt);
-		if (m.key.remoteJid && m.key.remoteJidAlt) registerLidPair(m.key.remoteJid, m.key.remoteJidAlt);
+		if (m.key.participant && m.key.participantAlt) registerLidPair(m.key.participant, m.key.participantAlt, sock._sessionPath);
+		if (m.key.remoteJid && m.key.remoteJidAlt) registerLidPair(m.key.remoteJid, m.key.remoteJidAlt, sock._sessionPath);
 		if (!m.isGroup && m.chat.endsWith("@lid")) m.chat = sock.findJidByLid(m.chat, store) || m.chat;
 		m.sender = sock.decodeJid((m.fromMe && sock.user?.id) || m.key.participantAlt || m.key.participant || m.chat || "");
+		if (m.sender.endsWith("@lid")) m.sender = sock.findJidByLid(m.sender, store) || m.sender;
 		if (m.isGroup) {
 			if (!store.groupMetadata) store.groupMetadata = await sock.groupFetchAllParticipating().catch(() => ({}));
-			let metadata = store.groupMetadata[m.chat] ? store.groupMetadata[m.chat] : (store.groupMetadata[m.chat] = await sock.groupMetadata(m.chat).catch(() => ({ ...store.groupMetadata[m.chat] })));
-			if (!metadata) {
-				metadata = await sock.groupMetadata(m.chat).catch(() => ({ ...store.groupMetadata[m.chat] }));
-				store.groupMetadata[m.chat] = metadata;
+			let metadata = store.groupMetadata[m.chat];
+			if (!hasValidParticipants(metadata)) {
+				const fetched = await fetchGroupMetaSafe(sock, m.chat);
+				if (hasValidParticipants(fetched)) {
+					const prevLabels = metadata?.memberLabels;
+					metadata = prevLabels ? { ...fetched, memberLabels: prevLabels } : fetched;
+					store.groupMetadata[m.chat] = metadata;
+					updateLidMapping(metadata);
+				} else {
+					metadata = metadata || { id: m.chat, participants: [] };
+				}
 			}
 			m.metadata = metadata;
 			m.metadata.size = (metadata.participants || []).length;
-			if (metadata.addressingMode === "lid") {
-				const participant = metadata.participants.find((a) => a.id === m.sender || a.phoneNumber === m.sender);
-				m.sender = participant?.phoneNumber || m.key.participantAlt || m.sender;
+			if (metadata.addressingMode === "lid" && Array.isArray(metadata.participants)) {
+				const participant = metadata.participants.find((a) => a.id === m.sender || a.phoneNumber === m.sender || (m.key.participant && a.id === m.key.participant));
+				m.sender = participant?.phoneNumber || m.key.participantAlt || (m.sender.endsWith("@lid") ? sock.findJidByLid(m.sender, store) || m.sender : m.sender);
 				m.metadata.owner = m.metadata?.participants?.find((p) => p.id === m.metadata.owner)?.id || m.metadata.owner;
 				m.metadata.subjectOwner = m.metadata?.participants?.find((p) => p.id === m.metadata.subjectOwner)?.id || m.metadata.subjectOwner;
 				if (!m.sender.endsWith("@g.us")) {
@@ -1650,14 +1713,24 @@ async function Serialize(sock, msg, store) {
 						name: (m.fromMe && sock.user?.name) || m.pushName,
 					};
 					if (store.contacts[m.sender].id && store.contacts[m.sender].phoneNumber) {
-						registerLidPair(store.contacts[m.sender].id, store.contacts[m.sender].phoneNumber);
+						registerLidPair(store.contacts[m.sender].id, store.contacts[m.sender].phoneNumber, sock._sessionPath);
 					}
 				}
 			}
+			const matchesAnyJid = (entry, targets) => {
+				for (const raw of [entry?.id, entry?.phoneNumber, entry?.lid]) {
+					if (!raw) continue;
+					const norm = jidNormalizedUser(raw);
+					if (targets.has(norm)) return true;
+					const resolved = sock.findJidByLid?.(norm, store);
+					if (resolved && targets.has(jidNormalizedUser(resolved))) return true;
+				}
+				return false;
+			};
 			let _admins;
 			Object.defineProperty(m, "admins", {
 				get() {
-					return (_admins ??= m.metadata?.participants ? m.metadata.participants.filter((p) => p.admin).map((p) => ({ id: p.id, phoneNumber: p.phoneNumber, admin: p.admin })) : []);
+					return (_admins ??= m.metadata?.participants ? m.metadata.participants.filter((p) => p.admin).map((p) => ({ id: p.id, phoneNumber: p.phoneNumber, lid: p.lid, admin: p.admin })) : []);
 				},
 				set(v) {
 					_admins = v;
@@ -1668,7 +1741,9 @@ async function Serialize(sock, msg, store) {
 			let _isAdmin;
 			Object.defineProperty(m, "isAdmin", {
 				get() {
-					return (_isAdmin ??= Boolean(m.admins.some((a) => a.id === m.sender || a.phoneNumber === m.sender)));
+					if (_isAdmin !== undefined) return _isAdmin;
+					const targets = extractParticipantJids([m.sender, m.key.participant, m.key.participantAlt, sock.findJidByLid?.(m.sender, store)]);
+					return (_isAdmin = Boolean(m.admins.some((a) => matchesAnyJid(a, targets))));
 				},
 				set(v) {
 					_isAdmin = v;
@@ -1679,7 +1754,9 @@ async function Serialize(sock, msg, store) {
 			let _isBotAdmin;
 			Object.defineProperty(m, "isBotAdmin", {
 				get() {
-					return (_isBotAdmin ??= Boolean(m.admins.some((a) => [botNumber, botLid].includes(a.id) || [botNumber, botLid].includes(a.phoneNumber))));
+					if (_isBotAdmin !== undefined) return _isBotAdmin;
+					const targets = extractParticipantJids([botNumber, botLid, sock.findJidByLid?.(botLid, store)]);
+					return (_isBotAdmin = Boolean(m.admins.some((a) => matchesAnyJid(a, targets))));
 				},
 				set(v) {
 					_isBotAdmin = v;
@@ -1731,7 +1808,7 @@ async function Serialize(sock, msg, store) {
 			m.isBotAdmin = false;
 			m.group = {};
 		}
-		if (m.key.addressingMode === "lid" && !m.sender.endsWith("@g.us")) {
+		if (!m.isGroup && m.key.addressingMode === "lid" && !m.sender.endsWith("@g.us")) {
 			store.contacts ??= {};
 			store.contacts[m.sender] = {
 				...(store.contacts[m.sender] || {}),
@@ -1740,7 +1817,7 @@ async function Serialize(sock, msg, store) {
 				name: (m.fromMe && sock.user?.name) || m.pushName,
 			};
 			if (store.contacts[m.sender].id && store.contacts[m.sender].phoneNumber) {
-				registerLidPair(store.contacts[m.sender].id, store.contacts[m.sender].phoneNumber);
+				registerLidPair(store.contacts[m.sender].id, store.contacts[m.sender].phoneNumber, sock._sessionPath);
 			}
 		}
 		let _isBaileys;
@@ -1856,6 +1933,17 @@ async function Serialize(sock, msg, store) {
 			configurable: true,
 			enumerable: true,
 		});
+		let _isBot;
+		Object.defineProperty(m, "isBot", {
+			get() {
+				return (_isBot ??= m.suspicionScore >= 60 && !m.fromMe);
+			},
+			set(v) {
+				_isBot = v;
+			},
+			configurable: true,
+			enumerable: true,
+		});
 		m.timestamp = (typeof m.messageTimestamp === "number" ? m.messageTimestamp : m.messageTimestamp?.low ? m.messageTimestamp.low : Number(m.messageTimestamp) || 0) || (m.msg?.timestampMs ? m.msg.timestampMs * 1000 : 0) || Math.floor(Date.now() / 1000);
 		m.isMedia = Boolean(m.msg?.mimetype || m.msg?.thumbnailDirectPath);
 		if (m.isMedia) {
@@ -1889,9 +1977,6 @@ async function Serialize(sock, msg, store) {
 				}
 
 				const resolvedQuotedParticipant = rawQuotedParticipant && rawQuotedParticipant.endsWith("@lid") ? sock.findJidByLid(rawQuotedParticipant, store, true) || rawQuotedParticipant : rawQuotedParticipant;
-				if (rawQuotedParticipant && rawQuotedParticipant !== resolvedQuotedParticipant) {
-					m.msg.contextInfo.participant = resolvedQuotedParticipant;
-				}
 
 				const isQuotedFromMe = Boolean(
 					m.msg?.contextInfo?.fromMe ||
@@ -1937,6 +2022,7 @@ async function Serialize(sock, msg, store) {
 					quotedObj.msg?.title ||
 					quotedObj.msg?.name ||
 					"";
+				quotedObj.text = quotedObj.body || qMsg?.conversation || qMsg?.caption || "";
 
 				quotedObj.isBaileys = isBaileysId(quotedObj.id);
 				const qsScore = quotedObj.isBaileys || isBotMessageType(quotedObj.message, quotedObj.type) || isProtobufAnomaly(quotedObj) ? 100 : 0;
