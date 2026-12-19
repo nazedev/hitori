@@ -15,6 +15,18 @@ const msgRetryCounterCache = new NodeCache();
 const WAConnection = baileys.default || baileys.makeWASocket || baileys;
 
 async function CloneBot(sock, from, m, store) {
+	const cloneStore = {
+		contacts: {},
+		presences: {},
+		messages: {},
+		groupMetadata: {},
+		loadMessage(remoteJid, id) {
+			const chatStore = this.messages?.[remoteJid];
+			if (!chatStore) return null;
+			if (chatStore.byId instanceof Map && chatStore.byId.has(id)) return chatStore.byId.get(id);
+			return Array.isArray(chatStore.array) ? chatStore.array.find((item) => item?.key?.id === id) || null : null;
+		},
+	};
 	async function startCloneBot() {
 		try {
 			const { version } = await fetchLatestWaWebVersion();
@@ -26,13 +38,8 @@ async function CloneBot(sock, from, m, store) {
 			const level = pino({ level: "silent" });
 
 			const getMessage = async (key) => {
-				if (store) {
-					const msg = await store.loadMessage(key.remoteJid, key.id);
-					return msg?.message || "";
-				}
-				return {
-					conversation: "Halo Saya Adalah Bot",
-				};
+				const msg = cloneStore.loadMessage(key.remoteJid, key.id);
+				return msg?.message || "";
 			};
 
 			client[from] = WAConnection(
@@ -42,11 +49,11 @@ async function CloneBot(sock, from, m, store) {
 					state,
 					msgRetryCounterCache,
 					getMessage,
-					stores: [store, global.store],
+					stores: [cloneStore],
 				}),
 			);
 
-			await Solving(client[from], store, cloneSessionPath);
+			await Solving(client[from], cloneStore, cloneSessionPath);
 
 			global.nodeMap = global.nodeMap || new Map();
 			const NODE_MAP_TTL = 60 * 1000;
@@ -153,9 +160,23 @@ async function CloneBot(sock, from, m, store) {
 				}
 				if (connection == "open") {
 					let botNumber = await client[from].decodeJid(client[from].user.id);
+					if (typeof global.db?.set?.[botNumber]?.public === "boolean") {
+						client[from].public = global.db.set[botNumber].public;
+					}
 					if (client[from]?.user?.lid && client[from]?.user?.id) {
 						updateLidMapping({ lid: client[from].user.lid, pn: client[from].user.id });
 					}
+					client[from]
+						.groupFetchAllParticipating?.()
+						.then((groups) => {
+							if (!groups) return;
+							for (const [jid, meta] of Object.entries(groups)) {
+								const prevLabels = cloneStore.groupMetadata[jid]?.memberLabels;
+								cloneStore.groupMetadata[jid] = prevLabels ? { ...meta, memberLabels: prevLabels } : meta;
+								updateLidMapping(meta);
+							}
+						})
+						.catch(() => {});
 					if (global.db?.set?.[botNumber] && !global.db?.set?.[botNumber]?.join) {
 						global.db.set[botNumber].original = false;
 						if (global.my?.ch?.length > 0 && global.my.ch.includes("@newsletter")) {
@@ -184,21 +205,17 @@ async function CloneBot(sock, from, m, store) {
 
 			client[from].ev.on("groups.upsert", (groups) => {
 				for (let n of groups) {
-					if (store?.groupMetadata) {
-						if (store.groupMetadata[n.id]) {
-							Object.assign(store.groupMetadata[n.id], n);
-						} else store.groupMetadata[n.id] = n;
-					}
+					if (cloneStore.groupMetadata[n.id]) {
+						Object.assign(cloneStore.groupMetadata[n.id], n);
+					} else cloneStore.groupMetadata[n.id] = n;
 					updateLidMapping(n);
 				}
 			});
 
 			client[from].ev.on("groups.update", (update) => {
 				for (let n of update) {
-					if (store?.groupMetadata) {
-						if (store.groupMetadata[n.id]) {
-							Object.assign(store.groupMetadata[n.id], n);
-						} else store.groupMetadata[n.id] = n;
+					if (cloneStore.groupMetadata[n.id]) {
+						Object.assign(cloneStore.groupMetadata[n.id], n);
 					}
 					updateLidMapping(n);
 				}
@@ -210,50 +227,48 @@ async function CloneBot(sock, from, m, store) {
 
 			client[from].ev.on("contacts.upsert", (contacts) => {
 				for (const contact of contacts) {
-					if (store?.contacts) store.contacts[contact.id] = Object.assign(store.contacts[contact.id] || {}, contact);
+					cloneStore.contacts[contact.id] = Object.assign(cloneStore.contacts[contact.id] || {}, contact);
 					updateLidMapping(contact);
 				}
-				if (store?.contacts && Object.keys(store.contacts).length > 5000) {
-					Object.keys(store.contacts)
+				if (Object.keys(cloneStore.contacts).length > 5000) {
+					Object.keys(cloneStore.contacts)
 						.slice(0, 500)
-						.forEach((k) => delete store.contacts[k]);
+						.forEach((k) => delete cloneStore.contacts[k]);
 				}
 			});
 
 			client[from].ev.on("contacts.update", (contacts) => {
 				for (const contact of contacts) {
-					if (store?.contacts) Object.assign(store.contacts[contact.id] || {}, contact);
+					Object.assign(cloneStore.contacts[contact.id] || {}, contact);
 					updateLidMapping(contact);
 				}
-				if (store?.contacts && Object.keys(store.contacts).length > 5000) {
-					Object.keys(store.contacts)
+				if (Object.keys(cloneStore.contacts).length > 5000) {
+					Object.keys(cloneStore.contacts)
 						.slice(0, 500)
-						.forEach((k) => delete store.contacts[k]);
+						.forEach((k) => delete cloneStore.contacts[k]);
 				}
 			});
 
 			client[from].ev.on("presence.update", (update) => {
 				const { id, presences } = update;
-				if (store) {
-					store.presences[id] = store.presences?.[id] || {};
-					for (const jid in presences) {
-						presences[jid].timestamp = Date.now();
-					}
-					Object.assign(store.presences[id], presences);
-					if (Object.keys(store.presences).length > 500) {
-						Object.keys(store.presences)
-							.slice(0, 50)
-							.forEach((k) => delete store.presences[k]);
-					}
+				cloneStore.presences[id] = cloneStore.presences[id] || {};
+				for (const jid in presences) {
+					presences[jid].timestamp = Date.now();
+				}
+				Object.assign(cloneStore.presences[id], presences);
+				if (Object.keys(cloneStore.presences).length > 500) {
+					Object.keys(cloneStore.presences)
+						.slice(0, 50)
+						.forEach((k) => delete cloneStore.presences[k]);
 				}
 			});
 
 			client[from].ev.on("group-participants.update", async (update) => {
-				await GroupParticipantsUpdate(client[from], update, store);
+				await GroupParticipantsUpdate(client[from], update, cloneStore);
 			});
 
 			client[from].ev.on("messages.upsert", async (message) => {
-				await MessagesUpsert(client[from], message, store);
+				await MessagesUpsert(client[from], message, cloneStore);
 			});
 
 			return client[from];
