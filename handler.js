@@ -28,6 +28,7 @@ import {
 	getRandom,
 	getBuffer,
 	fetchJson,
+	getUptime,
 	runtime,
 	clockString,
 	resolveTimeZone,
@@ -323,7 +324,7 @@ const sock = async (sock, m, store) => {
 		// Auto Set Bio
 		if (set.autobio) {
 			if (new Date() * 1 - set.status > 60000) {
-				await sock.updateProfileStatus(`${sock.user?.name || botname} | 🎯 Runtime : ${runtime(process.uptime())}`).catch((e) => {});
+				await sock.updateProfileStatus(`${sock.user?.name || botname} | 🎯 Runtime : ${runtime(getUptime())}`).catch((e) => {});
 				set.status = new Date() * 1;
 			}
 		}
@@ -2755,7 +2756,7 @@ const sock = async (sock, m, store) => {
 			case "tes":
 			case "bot":
 				{
-					if (!args[0] && !args[1]) return m.reply(`*Bot Telah Online Selama*\n*${runtime(process.uptime())}*`);
+					if (!args[0] && !args[1]) return m.reply(`*Bot Telah Online Selama*\n*${runtime(getUptime())}*`);
 					switch (args[0]) {
 						case "mode":
 						case "public":
@@ -3001,7 +3002,7 @@ Select Bot Settings:
 					let latensi = performance.now() - timestamp;
 					let neww = performance.now();
 					let oldd = performance.now();
-					let respon = `Kecepatan Respon ${latensi.toFixed(4)} _Second_ \n ${oldd - neww} _miliseconds_\n\nRuntime : ${runtime(process.uptime())}\n\n💻 Info Server\nRAM: ${formatp(os.totalmem() - os.freemem())} / ${formatp(os.totalmem())}\n\n_NodeJS Memory Usaage_\n${Object.keys(used)
+					let respon = `Kecepatan Respon ${latensi.toFixed(4)} _Second_ \n ${oldd - neww} _miliseconds_\n\nRuntime : ${runtime(getUptime())}\n\n💻 Info Server\nRAM: ${formatp(os.totalmem() - os.freemem())} / ${formatp(os.totalmem())}\n\n_NodeJS Memory Usaage_\n${Object.keys(used)
 						.map((key, _, arr) => `${key.padEnd(Math.max(...arr.map((v) => v.length)), " ")}: ${formatp(used[key])}`)
 						.join("\n")}\n\n${
 						cpus[0]
