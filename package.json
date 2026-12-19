@@ -54,6 +54,7 @@
 		"js-chess-engine": "^2.4.6",
 		"mongoose": "^9.8.0",
 		"mysql2": "^3.23.1",
+		"naze-api": "^2.2.0",
 		"node-cache": "^5.1.2",
 		"node-cron": "^4.2.1",
 		"node-webpmux": "^3.2.1",
