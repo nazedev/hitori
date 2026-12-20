@@ -11,7 +11,7 @@ import { Chess } from "chess.js";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
 import { performance } from "perf_hooks";
-import { exec, execSync } from "child_process";
+import { exec, execSync, execFile, execFileSync } from "child_process";
 import { parsePhoneNumber } from "awesome-phonenumber";
 import baileys, { generateWAMessageContent, jidNormalizedUser, getContentType, areJidsSameUser } from "baileys";
 
@@ -85,6 +85,33 @@ try {
 
 const readmore = String.fromCharCode(8206).repeat(999);
 const almost = 0.66;
+const execFileAsync = util.promisify(execFile);
+let _pythonCmd = undefined;
+function getPython3Command() {
+	if (_pythonCmd !== undefined) return _pythonCmd;
+	const candidates =
+		process.platform === "win32"
+			? [
+					{ bin: "python", args: [] },
+					{ bin: "py", args: ["-3"] },
+					{ bin: "python3", args: [] },
+				]
+			: [
+					{ bin: "python3", args: [] },
+					{ bin: "python", args: [] },
+				];
+	for (const candidate of candidates) {
+		try {
+			const out = execFileSync(candidate.bin, [...candidate.args, "--version"], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "pipe"] });
+			if (/Python\s+3\./i.test(out)) {
+				_pythonCmd = candidate;
+				return _pythonCmd;
+			}
+		} catch {}
+	}
+	_pythonCmd = null;
+	return null;
+}
 let _badWordsCache = null;
 function getBadWordsLower() {
 	return (_badWordsCache ??= (global.badWords || []).map((v) => v.toLowerCase()));
@@ -3024,25 +3051,27 @@ Select Bot Settings:
 			case "speedtest":
 			case "speed":
 				{
+					const py = getPython3Command();
+					if (!py) return m.reply("Python 3 tidak ditemukan di server/perangkat ini.");
 					m.reply("Testing Speed...");
-					let cp = require("child_process");
-					let { promisify } = require("util");
-					let exec = promisify(cp.exec).bind(cp);
 					let o;
 					try {
-						o = await exec("python3 speed.py --share");
+						o = await execFileAsync(py.bin, [...py.args, "speed.py", "--share"], { timeout: 60000 });
 					} catch (e) {
 						o = e;
 					} finally {
-						let { stdout, stderr } = o;
-						if (stdout.trim()) m.reply(stdout);
-						if (stderr.trim()) m.reply(stderr);
+						const stdout = String(o?.stdout || "").trim();
+						const stderr = String(o?.stderr || "").trim();
+						if (stdout) m.reply(stdout);
+						if (stderr) m.reply(stderr);
+						if (!stdout && !stderr && o?.message) m.reply(o.message);
 					}
 				}
 				break;
 			case "afk":
 				{
 					let user = db.users[m.sender];
+					if (!user) return;
 					user.afkTime = +new Date();
 					user.afkReason = text;
 					m.reply(`@${m.sender.split("@")[0]} Telah Afk${text ? ": " + text : ""}`);
