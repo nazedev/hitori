@@ -1,6 +1,6 @@
 {
 	"name": "hitori",
-	"version": "1.2.3",
+	"version": "1.2.4",
 	"description": "Bot WhatsApp Using Lib Baileys Multi Device",
 	"keywords": [
 		"whatsapp-bot",
@@ -42,7 +42,7 @@
 		"@inquirer/prompts": "^7.0.0",
 		"@napi-rs/canvas": "^1.0.3",
 		"awesome-phonenumber": "^7.8.0",
-		"baileys": "^7.0.0-rc14",
+		"baileys": "^7.2.4",
 		"boxen": "^8.0.0",
 		"chalk": "^5.6.2",
 		"chess.js": "^1.4.0",
