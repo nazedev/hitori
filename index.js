@@ -125,9 +125,18 @@ global.fetchApi = async (endpoint = "/", data = {}, options = {}) => {
 				}
 				let streamPath = typeof options.stream === "string" ? options.stream : path.join(process.cwd(), "database/temp", "temp-" + Date.now() + "." + ext);
 				const writeStream = fs.createWriteStream(streamPath);
-				Readable.fromWeb(res.body).pipe(writeStream);
+				const webStream = Readable.fromWeb(res.body);
+				const onStreamError = (err) => {
+					try {
+						writeStream.destroy();
+					} catch {}
+					fs.promises.unlink(streamPath).catch(() => {});
+					reject(err);
+				};
+				webStream.on("error", onStreamError);
+				writeStream.on("error", onStreamError);
 				writeStream.on("finish", () => resolve(streamPath));
-				writeStream.on("error", reject);
+				webStream.pipe(writeStream);
 			} else {
 				if (options.buffer) {
 					resolve(Buffer.from(await res.arrayBuffer()));
@@ -820,6 +829,8 @@ let isCleaningUp = false;
 const cleanup = async (signal) => {
 	if (isCleaningUp) return;
 	isCleaningUp = true;
+	const forceExit = setTimeout(() => process.exit(0), 10000);
+	forceExit.unref?.();
 	console.log(chalk.greenBright(`[SYSTEM] Received ${signal}. Menyimpan database...`));
 	try {
 		if (global._healthServer) global._healthServer.close();
@@ -831,6 +842,7 @@ const cleanup = async (signal) => {
 	} catch (e) {
 		console.error(chalk.redBright(`[SYSTEM] Failed to write database during cleanup:`, e));
 	}
+	clearTimeout(forceExit);
 	process.exit(0);
 };
 
