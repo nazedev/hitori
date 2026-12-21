@@ -685,6 +685,7 @@ async function LoadDataBase(sock, m) {
 			leave: false,
 			setinfo: false,
 			antilink: false,
+			antilinkch: false,
 			demote: false,
 			antitoxic: false,
 			promote: false,
