@@ -201,16 +201,22 @@ function _scheduleLidPersist(lid, pn, sessionPath = _currentSessionPath) {
 		.replace(/[^0-9]/g, "");
 	if (!lidUser || !pnUser || lidUser === pnUser) return;
 	_lidPersistQueue.set(`${targetSession}|${lidUser}|${pnUser}`, { sessionPath: targetSession, lid, pn });
+	if (_lidPersistQueue.size >= 500) {
+		_flushLidPersistQueue();
+		return;
+	}
 
 	if (_lidPersistTimer) clearTimeout(_lidPersistTimer);
 	_lidPersistTimer = setTimeout(_flushLidPersistQueue, 5000);
+	_lidPersistTimer.unref?.();
 
 	if (!_lidPersistMaxTimer) {
 		_lidPersistMaxTimer = setTimeout(_flushLidPersistQueue, 10000);
+		_lidPersistMaxTimer.unref?.();
 	}
 }
 
-function registerLidPair(lid, phoneNumber, sessionPath = _currentSessionPath) {
+function registerLidPair(lid, phoneNumber, sessionPath = _currentSessionPath, persist = true) {
 	if (!lid || !phoneNumber) return;
 	const lidStr = String(lid).trim();
 	const pnStr = String(phoneNumber).trim();
@@ -246,7 +252,7 @@ function registerLidPair(lid, phoneNumber, sessionPath = _currentSessionPath) {
 	lidMap.set(lidJid, pnJid);
 	lidMap.set(lidUser, pnJid);
 
-	if (isNewPair) _scheduleLidPersist(lidJid, pnJid, sessionPath);
+	if (persist && isNewPair) _scheduleLidPersist(lidJid, pnJid, sessionPath);
 }
 
 function updateLidMapping(update) {
@@ -312,7 +318,7 @@ async function loadSessionLidMappings(sessionPath = "./nazedev") {
 			const pairs = await fetchSessionLidMappings(sessionPath).catch(() => []);
 			if (Array.isArray(pairs)) {
 				for (const item of pairs) {
-					if (item?.lid && item?.pn) registerLidPair(item.lid, item.pn);
+					if (item?.lid && item?.pn) registerLidPair(item.lid, item.pn, sessionPath, false);
 				}
 			}
 			return;
@@ -328,11 +334,11 @@ async function loadSessionLidMappings(sessionPath = "./nazedev") {
 				if (f.endsWith("_reverse.json")) {
 					const lid = f.slice("lid-mapping-".length, -"_reverse.json".length);
 					const pn = JSON.parse(await fs.promises.readFile(fullPath, "utf-8"));
-					if (lid && pn) registerLidPair(lid, pn);
+					if (lid && pn) registerLidPair(lid, pn, sessionPath, false);
 				} else {
 					const pn = f.slice("lid-mapping-".length, -".json".length);
 					const lid = JSON.parse(await fs.promises.readFile(fullPath, "utf-8"));
-					if (lid && pn) registerLidPair(lid, pn);
+					if (lid && pn) registerLidPair(lid, pn, sessionPath, false);
 				}
 			} catch {}
 		}
@@ -621,6 +627,7 @@ async function MessagesUpsert(sock, message, store) {
 				const remoteJid = msg.key.remoteJid;
 				if (!remoteJid) continue;
 				if (remoteJid.endsWith("@bot") || msg.key?.participant?.endsWith("@bot")) continue;
+				if (msg.messageStubType === (proto.WebMessageInfo?.StubType?.CIPHERTEXT ?? 2) && !msg.message) continue;
 
 				(store.messages ??= {})[remoteJid] ??= {};
 				store.messages[remoteJid].array ??= [];
@@ -637,11 +644,20 @@ async function MessagesUpsert(sock, message, store) {
 					}
 					store.messages[remoteJid].byId = byId;
 				}
-				if (msg.key.id && store.messages[remoteJid].keyId.has(msg.key.id)) continue;
-				store.messages[remoteJid].array.push(msg);
-				if (msg.key.id) {
-					store.messages[remoteJid].keyId.add(msg.key.id);
+				if (msg.key.id && store.messages[remoteJid].keyId.has(msg.key.id)) {
+					const existing = store.messages[remoteJid].byId.get(msg.key.id);
+					const existingMsg = existing?.message || decompressMessage(existing)?.message;
+					if (!msg.message || existingMsg) continue;
+					const idx = store.messages[remoteJid].array.indexOf(existing);
+					if (idx !== -1) store.messages[remoteJid].array[idx] = msg;
+					else store.messages[remoteJid].array.push(msg);
 					store.messages[remoteJid].byId.set(msg.key.id, msg);
+				} else {
+					store.messages[remoteJid].array.push(msg);
+					if (msg.key.id) {
+						store.messages[remoteJid].keyId.add(msg.key.id);
+						store.messages[remoteJid].byId.set(msg.key.id, msg);
+					}
 				}
 
 				const maxChatLen = global.chatLength || 200;
