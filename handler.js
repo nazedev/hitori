@@ -606,7 +606,7 @@ const sock = async (sock, m, store) => {
 		}
 
 		// Filter Bot & Ban
-		if (m.isBot) return;
+		if (m.isBot && !isCreator) return;
 		if (isBan && !isCreator) return;
 
 		if (set.welcomepc && sock.public && !m.isGroup && !m.fromMe && !isCreator && m.chat?.endsWith("@s.whatsapp.net") && m.type !== "protocolMessage" && m.type !== "reactionMessage" && (budy || body || m.isMedia)) {
