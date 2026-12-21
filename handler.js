@@ -513,9 +513,12 @@ const sock = async (sock, m, store) => {
 				}
 			}
 
-			// Anti Link Group
-			if (db.groups?.[m.chat]?.antilink && !isCreator && m.isBotAdmin && !m.isAdmin) {
-				if (budy.match("chat.whatsapp.com/")) {
+			if ((db.groups?.[m.chat]?.antilink || db.groups?.[m.chat]?.antilinkch) && !isCreator && m.isBotAdmin && !m.isAdmin) {
+				const linkText = budy || body || m.text || "";
+				const hitGroupLink = db.groups?.[m.chat]?.antilink && /chat\.whatsapp\.com\/[0-9A-Za-z]+/i.test(linkText);
+				const hitChannelLink = db.groups?.[m.chat]?.antilinkch && /whatsapp\.com\/channel\/[0-9A-Za-z]+/i.test(linkText);
+				if (hitGroupLink || hitChannelLink) {
+					const linkLabel = hitGroupLink && hitChannelLink ? "Link Grup & Saluran" : hitChannelLink ? "Link Saluran" : "Link Grup";
 					await sock.sendMessage(m.chat, {
 						delete: {
 							remoteJid: m.chat,
@@ -528,12 +531,12 @@ const sock = async (sock, m, store) => {
 						m.chat,
 						{
 							extendedTextMessage: {
-								text: `Terdeteksi @${m.sender.split("@")[0]} Mengirim Link Group\nMaaf Link Harus Di Hapus..`,
+								text: `Terdeteksi @${m.sender.split("@")[0]} Mengirim ${linkLabel}\nMaaf Link Harus Di Hapus..`,
 								contextInfo: {
 									mentionedJid: [m.key.participantAlt || m.sender],
 									isForwarded: true,
 									forwardingScore: 1,
-									quotedMessage: { conversation: "*Anti Link❗*" },
+									quotedMessage: { conversation: `*Anti ${linkLabel}❗*` },
 									...m.key,
 								},
 							},
@@ -1594,7 +1597,17 @@ const sock = async (sock, m, store) => {
 			case "whitelist":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					if (!text) return m.reply(`*Format Salah!*\n\nContoh penggunaan:\n- ${prefix + command} user list\n- ${prefix + command} user add 1,3\n- ${prefix + command} user del 1\n- ${prefix + command} group add 1,2\n- ${prefix + command} clear`);
+					if (!text)
+						return m.reply(
+							`*📋 WHITELIST MANAGER*\n\n` +
+								`- *${prefix + command} user list* — Lihat daftar user beserta nomor urutnya\n` +
+								`- *${prefix + command} user add 1,3* — Tambahkan user ke whitelist berdasarkan nomor urut\n` +
+								`- *${prefix + command} user del 1* — Hapus user dari whitelist\n` +
+								`- *${prefix + command} group list* — Lihat daftar grup beserta nomor urutnya\n` +
+								`- *${prefix + command} group add 1,2* — Tambahkan grup ke whitelist\n` +
+								`- *${prefix + command} group del 1* — Hapus grup dari whitelist\n` +
+								`- *${prefix + command} clear* — Kosongkan seluruh daftar whitelist`,
+						);
 					const botNumber = await sock.decodeJid(sock.user.id);
 					if (!global.db.set[botNumber].whitelist) global.db.set[botNumber].whitelist = [];
 					let whitelistArray = global.db.set[botNumber].whitelist;
@@ -2028,9 +2041,14 @@ const sock = async (sock, m, store) => {
 								.catch((e) => m.reply("Gagal backup: ", +e));
 							break;
 						case "auto":
-							if (set.autobackup) return m.reply("Sudah Aktif Sebelumnya!");
-							set.autobackup = true;
-							m.reply("Sukses Mengaktifkan Auto Backup");
+							if (/off|false/i.test(args[1])) {
+								set.autobackup = false;
+								m.reply("Sukses Menonaktifkan Auto Backup");
+							} else {
+								if (set.autobackup) return m.reply("Sudah Aktif Sebelumnya!");
+								set.autobackup = true;
+								m.reply("Sukses Mengaktifkan Auto Backup");
+							}
 							break;
 						case "session":
 							await m.reply({
@@ -2053,7 +2071,13 @@ const sock = async (sock, m, store) => {
 							});
 							break;
 						default:
-							m.reply("Gunakan perintah:\n- backup all\n- backup auto\n- backup session\n- backup database");
+							m.reply(
+								`*💾 BACKUP MENU*\n\n` +
+									`- *${prefix + command} all* — Arsipkan seluruh folder bot (.tar.gz) & kirim ke chat\n` +
+									`- *${prefix + command} auto [on/off]* (${set.autobackup ? "🟢 ON" : "🔴 OFF"}) — Kirim backup database otomatis tiap jam 00:00\n` +
+									`- *${prefix + command} session* — Kirim file creds.json sesi bot saat ini\n` +
+									`- *${prefix + command} database* — Kirim file database bot (.json)`,
+							);
 					}
 				}
 				break;
@@ -2564,6 +2588,9 @@ const sock = async (sock, m, store) => {
 							} else m.reply("Silahkan Pilih :\n90 hari, 7 hari, 1 hari, off");
 							break;
 						case "antilink":
+						case "antilinkch":
+						case "antichannel":
+						case "antilinksaluran":
 						case "antivirtex":
 						case "antidelete":
 						case "welcome":
@@ -2575,16 +2602,37 @@ const sock = async (sock, m, store) => {
 						case "antitagsw":
 						case "leave":
 						case "promote":
-						case "demote":
+						case "demote": {
+							const rawOpt = args[0].toLowerCase();
+							const optKey = rawOpt === "antichannel" || rawOpt === "antilinksaluran" ? "antilinkch" : rawOpt;
+							const groupDesc = {
+								antilink: "Hapus otomatis pesan berisi link grup WhatsApp",
+								antilinkch: "Hapus otomatis pesan berisi link saluran/channel WhatsApp",
+								antivirtex: "Hapus & kick pengirim pesan virtex/bug panjang",
+								antidelete: "Kirim ulang pesan yang dihapus anggota grup",
+								welcome: "Kirim sambutan saat ada anggota baru masuk",
+								leave: "Kirim pesan saat ada anggota keluar/dikick",
+								promote: "Kirim notifikasi saat anggota dijadikan admin",
+								demote: "Kirim notifikasi saat admin dicopot",
+								setinfo: "Kirim notifikasi perubahan info/pengaturan grup",
+								nsfw: "Izinkan fitur konten NSFW di grup ini",
+								waktusholat: "Kirim pengingat waktu sholat otomatis",
+								antihidetag: "Hapus pesan hidetag yang menandai semua anggota",
+								antitoxic: "Hapus pesan yang mengandung kata kasar/toxic",
+								antitagsw: "Peringatkan & kick anggota yang menandai grup di SW",
+							};
 							if (/on|true/i.test(args[1])) {
-								if (set[args[0]]) return m.reply("*Sudah Aktif Sebelumnya*");
-								set[args[0]] = true;
+								if (set[optKey]) return m.reply("*Sudah Aktif Sebelumnya*");
+								set[optKey] = true;
 								m.reply("*Sukses Change To On*");
 							} else if (/off|false/i.test(args[1])) {
-								set[args[0]] = false;
+								set[optKey] = false;
 								m.reply("*Sukses Change To Off*");
-							} else m.reply(`❗${args[0].charAt(0).toUpperCase() + args[0].slice(1)} on/off`);
+							} else {
+								m.reply(`*${optKey}* (${set[optKey] ? "🟢 ON" : "🔴 OFF"})\n_${groupDesc[optKey] || ""}_\n\nExample: *${prefix + command} ${optKey} on/off*`);
+							}
 							break;
+						}
 						case "setwelcome":
 						case "setleave":
 						case "setpromote":
@@ -2600,7 +2648,34 @@ const sock = async (sock, m, store) => {
 							break;
 						default:
 							m.reply(
-								`Settings Group ${m.metadata.subject}\n- open\n- close\n- join acc/reject\n- disappearing 90/7/1/off\n- antilink on/off ${set.antilink ? "🟢" : "🔴"}\n- antivirtex on/off ${set.antivirtex ? "🟢" : "🔴"}\n- antidelete on/off ${set.antidelete ? "🟢" : "🔴"}\n- welcome on/off ${set.welcome ? "🟢" : "🔴"}\n- leave on/off ${set.leave ? "🟢" : "🔴"}\n- promote on/off ${set.promote ? "🟢" : "🔴"}\n- demote on/off ${set.demote ? "🟢" : "🔴"}\n- setinfo on/off ${set.setinfo ? "🟢" : "🔴"}\n- nsfw on/off ${set.nsfw ? "🟢" : "🔴"}\n- waktusholat on/off ${set.waktusholat ? "🟢" : "🔴"}\n- antihidetag on/off ${set.antihidetag ? "🟢" : "🔴"}\n- antitoxic on/off ${set.antitoxic ? "🟢" : "🔴"}\n- antitagsw on/off ${set.antitagsw ? "🟢" : "🔴"}\n\n- setwelcome _textnya_\n- setleave _textnya_\n- setpromote _textnya_\n- setdemote _textnya_\n\nExample:\n${prefix + command} antilink off`,
+								`*⚙️ SETTINGS GROUP — ${m.metadata.subject}*\n\n` +
+									`*🔧 Aksi Cepat:*\n` +
+									`- *open* — Buka grup (semua anggota bisa chat)\n` +
+									`- *close* — Tutup grup (khusus admin yang bisa chat)\n` +
+									`- *join acc/reject* — Terima/tolak semua permintaan gabung\n` +
+									`- *disappearing 90/7/1/off* — Atur durasi pesan sementara\n\n` +
+									`*🛡️ Keamanan & Moderasi (on/off):*\n` +
+									`- *antilink* ${set.antilink ? "🟢" : "🔴"} — Hapus link grup WA\n` +
+									`- *antilinkch* ${set.antilinkch ? "🟢" : "🔴"} — Hapus link saluran/channel WA\n` +
+									`- *antivirtex* ${set.antivirtex ? "🟢" : "🔴"} — Hapus & kick pesan virtex/bug\n` +
+									`- *antidelete* ${set.antidelete ? "🟢" : "🔴"} — Kirim ulang pesan yang dihapus\n` +
+									`- *antihidetag* ${set.antihidetag ? "🟢" : "🔴"} — Hapus pesan hidetag semua member\n` +
+									`- *antitoxic* ${set.antitoxic ? "🟢" : "🔴"} — Hapus pesan berkonten kata kasar\n` +
+									`- *antitagsw* ${set.antitagsw ? "🟢" : "🔴"} — Tindak anggota yang tag grup di SW\n\n` +
+									`*📢 Notifikasi & Fitur (on/off):*\n` +
+									`- *welcome* ${set.welcome ? "🟢" : "🔴"} — Sambutan anggota baru masuk\n` +
+									`- *leave* ${set.leave ? "🟢" : "🔴"} — Info anggota keluar/dikick\n` +
+									`- *promote* ${set.promote ? "🟢" : "🔴"} — Info anggota naik jadi admin\n` +
+									`- *demote* ${set.demote ? "🟢" : "🔴"} — Info admin dicopot\n` +
+									`- *setinfo* ${set.setinfo ? "🟢" : "🔴"} — Info perubahan pengaturan grup\n` +
+									`- *nsfw* ${set.nsfw ? "🟢" : "🔴"} — Izinkan perintah NSFW di grup\n` +
+									`- *waktusholat* ${set.waktusholat ? "🟢" : "🔴"} — Pengingat jadwal sholat otomatis\n\n` +
+									`*✏️ Custom Teks:*\n` +
+									`- *setwelcome* _teks_ — Ubah teks sambutan\n` +
+									`- *setleave* _teks_ — Ubah teks keluar\n` +
+									`- *setpromote* _teks_ — Ubah teks promote\n` +
+									`- *setdemote* _teks_ — Ubah teks demote\n\n` +
+									`Example:\n*${prefix + command} antilinkch on*`,
 							);
 					}
 				}
@@ -2808,7 +2883,17 @@ const sock = async (sock, m, store) => {
 								set.grouponly = false;
 								set.privateonly = true;
 								m.reply("*Sukses Change To Private Only*");
-							} else m.reply("Mode self/public/group/private/all");
+							} else {
+								const curMode = !sock.public ? "Self" : set.grouponly && set.privateonly ? "Public (Semua Chat)" : set.grouponly ? "Group Only" : "Private Only";
+								m.reply(
+									`*👥 BOT MODE* (Saat ini: *${curMode}*)\n\n` +
+										`- *public / all* — Bot aktif untuk semua orang di grup & private chat\n` +
+										`- *self* — Bot hanya merespons owner\n` +
+										`- *group* — Bot hanya merespons di dalam grup (owner tetap bebas)\n` +
+										`- *private* — Bot hanya merespons di private chat (owner tetap bebas)\n\n` +
+										`Example: *${prefix + command} mode public*`,
+								);
+							}
 							break;
 						case "log":
 						case "anticall":
@@ -2819,8 +2904,20 @@ const sock = async (sock, m, store) => {
 						case "welcomepc":
 						case "multiprefix":
 						case "antispam":
-						case "didyoumean":
+						case "didyoumean": {
 							if (!isCreator) return m.reply(global.mess.owner);
+							const botToggleDesc = {
+								log: "Tampilkan log pesan masuk di konsol/terminal",
+								anticall: "Tolak panggilan masuk & kirim kontak owner otomatis",
+								autobio: "Perbarui bio profil bot otomatis dengan runtime",
+								autoread: "Tandai semua pesan masuk sebagai sudah dibaca",
+								autotyping: "Tampilkan status mengetik saat bot memproses perintah",
+								readsw: "Otomatis lihat status/story WhatsApp dan lapor ke owner",
+								welcomepc: "Kirim pesan sambutan otomatis untuk chat pribadi baru",
+								multiprefix: "Izinkan semua simbol/emoji sebagai prefix perintah",
+								antispam: "Beri jeda 5 detik per perintah untuk mencegah spam",
+								didyoumean: "Sarankan perintah terdekat jika user salah ketik",
+							};
 							if (args[1] == "on") {
 								if (set[args[0]]) return m.reply("*Sudah Aktif Sebelumnya*");
 								set[args[0]] = true;
@@ -2828,8 +2925,11 @@ const sock = async (sock, m, store) => {
 							} else if (args[1] == "off") {
 								set[args[0]] = false;
 								m.reply("*Sukses Change To Off*");
-							} else m.reply(`${args[0].charAt(0).toUpperCase() + args[0].slice(1)} on/off`);
+							} else {
+								m.reply(`*${args[0]}* (${set[args[0]] ? "🟢 ON" : "🔴 OFF"})\n_${botToggleDesc[args[0]] || ""}_\n\nExample: *${prefix + command} ${args[0]} on/off*`);
+							}
 							break;
+						}
 						case "setwelcomepc":
 							if (!isCreator) return m.reply(global.mess.owner);
 							if (!args[1]) return m.reply(`Example:\n${prefix + command} setwelcomepc Halo @user, @ucapan! Selamat datang di @bot\n\nAtau reset ke default:\n${prefix + command} setwelcomepc reset`);
@@ -2947,7 +3047,7 @@ const sock = async (sock, m, store) => {
 							} else if (args[1] == "off") {
 								set.authorPrefix = "";
 								m.reply(global.mess.done);
-							} else m.reply(`${args[0].charAt(0).toUpperCase() + args[0].slice(1)} on/off`);
+							} else m.reply(`*authorPrefix* (${set.authorPrefix ? "🟢 ON" : "🔴 OFF"})\n_Wajibkan owner memakai prefix (.) saat menjalankan perintah_\n\nExample: *${prefix + command} author on/off*`);
 							break;
 						case "whitelist":
 						case "whitelistmode":
@@ -2958,36 +3058,34 @@ const sock = async (sock, m, store) => {
 							} else if (args[1] == "off") {
 								set.whitelistonly = false;
 								m.reply("*Sukses Change To Normal Mode*");
-							} else m.reply("Whitelist on/off");
+							} else m.reply(`*whitelist* (${set.whitelistonly ? "🟢 ON" : "🔴 OFF"})\n_Batasi bot agar hanya merespons chat/grup yang terdaftar di whitelist_\n\nExample: *${prefix + command} whitelist on/off*`);
 							break;
 						default: {
 							let menuList = `*⚙️ SETTINGS BOT ⚙️*
-					
-Select Bot Settings:
 
 *👥 Mode Penggunaan:*
-- Mode Bot : *${prefix + command} mode [public/self/group/private]*
-- Whitelist Mode : *${prefix + command} whitelist [on/off]*
+- *${prefix + command} mode [public/self/group/private]* — Atur jangkauan akses bot
+- *${prefix + command} whitelist [on/off]* — Batasi bot hanya untuk chat di whitelist
 
 *🎛️ Fitur Otomatis (on/off):*
-- Anti Call : *${prefix + command} anticall [on/off]*
-- Anti Spam : *${prefix + command} antispam [on/off]*
-- Auto Bio : *${prefix + command} autobio [on/off]*
-- Auto Read : *${prefix + command} autoread [on/off]*
-- Auto Typing : *${prefix + command} autotyping [on/off]*
-- Read Status/SW : *${prefix + command} readsw [on/off]*
-- Welcome Private : *${prefix + command} welcomepc [on/off]*
-- Text Welcome PC : *${prefix + command} setwelcomepc [teks/reset]*
+- *${prefix + command} anticall* ${set.anticall ? "🟢" : "🔴"} — Tolak panggilan masuk otomatis
+- *${prefix + command} antispam* ${set.antispam ? "🟢" : "🔴"} — Jeda 5 detik antar perintah
+- *${prefix + command} autobio* ${set.autobio ? "🟢" : "🔴"} — Update bio bot dengan runtime
+- *${prefix + command} autoread* ${set.autoread ? "🟢" : "🔴"} — Baca pesan masuk otomatis
+- *${prefix + command} autotyping* ${set.autotyping ? "🟢" : "🔴"} — Status mengetik saat memproses
+- *${prefix + command} readsw* ${set.readsw ? "🟢" : "🔴"} — Lihat SW otomatis & lapor owner
+- *${prefix + command} welcomepc* ${set.welcomepc ? "🟢" : "🔴"} — Sambutan otomatis chat pribadi baru
+- *${prefix + command} setwelcomepc [teks/reset]* — Ubah teks sambutan private chat
 
 *🛠️ System Settings:*
-- Multi Prefix : *${prefix + command} multiprefix [on/off]*
-- Did You Mean : *${prefix + command} didyoumean [on/off]*
-- Log Console : *${prefix + command} log [on/off]*
-- Author Prefix : *${prefix + command} author [on/off]*
+- *${prefix + command} multiprefix* ${set.multiprefix ? "🟢" : "🔴"} — Izinkan semua simbol/emoji jadi prefix
+- *${prefix + command} didyoumean* ${set.didyoumean ? "🟢" : "🔴"} — Saran perintah saat salah ketik
+- *${prefix + command} log* ${set.log ? "🟢" : "🔴"} — Tampilkan log chat di konsol
+- *${prefix + command} author* ${set.authorPrefix ? "🟢" : "🔴"} — Wajibkan prefix untuk owner
 
 *📊 Info & Status:*
-- Cek Semua Setting : *${prefix + command} set*
-- Cek Runtime Bot : *${prefix + command}*`;
+- *${prefix + command} set* — Lihat ringkasan semua setting bot
+- *${prefix + command}* — Cek runtime bot`;
 							if (args[0] || args[1]) m.reply(menuList);
 						}
 					}
@@ -5957,7 +6055,15 @@ Select Bot Settings:
 							m.reply("Berhasil Menghapus Sesi Game");
 							break;
 						default:
-							m.reply(`🐍🪜GAME ULARTANGGA\nCommand: ${prefix + command} <command>\n- create\n- join\n- start\n- leave\n- end`);
+							m.reply(
+								`*🐍🪜 GAME ULAR TANGGA*\n\n` +
+									`- *${prefix + command} create* — Buat room baru di grup ini\n` +
+									`- *${prefix + command} join* — Gabung ke room yang sedang dibuka (maks 8 pemain)\n` +
+									`- *${prefix + command} start* — Mulai permainan (khusus host, min 2 pemain)\n` +
+									`- *${prefix + command} leave* — Keluar dari room sebelum permainan dimulai\n` +
+									`- *${prefix + command} end* — Hapus sesi permainan (khusus host)\n\n` +
+									`_Saat bermain, reply papan dengan *roll* atau *kocok* untuk lempar dadu._`,
+							);
 					}
 				}
 				break;
@@ -6135,7 +6241,18 @@ Select Bot Settings:
 								chess[m.chat].acc = false;
 								m.reply(`♟️${command.toUpperCase()} GAME\n\n@${m.sender.split("@")[0]} Menantang @${m.mentionedJid[0].split("@")[0]}\nUntuk Bergabung ${prefix + command} join`);
 							} else {
-								m.reply(`♟️${command.toUpperCase()} GAME\n\nExample: ${prefix + command} @tag/number\n- start\n- leave\n- join\n- computer\n- hint (saran langkah)\n- eval (evaluasi posisi)\n- end`);
+								m.reply(
+									`*♟️ ${command.toUpperCase()} GAME*\n\n` +
+										`- *${prefix + command} @tag* — Tantang pemain lain untuk bermain PvP\n` +
+										`- *${prefix + command} join* — Terima tantangan catur\n` +
+										`- *${prefix + command} start* — Mulai pertandingan setelah lawan bergabung\n` +
+										`- *${prefix + command} computer* — Mulai/hapus sesi catur melawan AI bot\n` +
+										`- *${prefix + command} hint* — Minta saran langkah terbaik dari AI\n` +
+										`- *${prefix + command} eval* — Evaluasi peluang menang & skor posisi papan\n` +
+										`- *${prefix + command} leave* — Keluar / batalkan sesi catur\n` +
+										`- *${prefix + command} end* — Hentikan sesi catur aktif\n\n` +
+										`_Saat bermain, reply papan dengan format langkah: *e2 e4*_`,
+								);
 							}
 					}
 				}
@@ -6176,7 +6293,7 @@ Select Bot Settings:
 							name: "quick_reply",
 							buttonParamsJson: JSON.stringify({
 								display_text: `${c.rank}${c.suit}`,
-								id: `.${command} play ${c.rank}${c.suit}`,
+								id: `${prefix + command} play ${c.rank}${c.suit}`,
 							}),
 						}));
 						if (hasStart && !sess.hasMatching(playerId)) {
@@ -6184,7 +6301,7 @@ Select Bot Settings:
 								name: "quick_reply",
 								buttonParamsJson: JSON.stringify({
 									display_text: "🍺 Minum",
-									id: `.${command} minum`,
+									id: `${prefix + command} minum`,
 								}),
 							});
 						}
@@ -6195,7 +6312,7 @@ Select Bot Settings:
 								footer: `Kartumu (${p.cards.length}): ${p.cards.map((c) => c.rank + c.suit).join(", ")}`,
 								buttons,
 							},
-							{ quoted: m },
+							playerId === m.chat ? { quoted: m } : {},
 						);
 					};
 
@@ -6249,6 +6366,7 @@ Select Bot Settings:
 										id: m.chat,
 										host: m.sender,
 									});
+									cangkulan[m.chat].time = Date.now();
 									cangkulan[m.chat].players.push({ id: m.sender, cards: [] });
 									m.reply(`✅ *Room Cangkulan berhasil dibuat!*\n` + `Ajak teman: ${prefix + command} join\n` + `Mulai game: ${prefix + command} start`);
 								}
@@ -6263,6 +6381,7 @@ Select Bot Settings:
 								if (cangkulan[m.chat].players.length < 2) return m.reply("❌ Minimal 2 pemain!");
 								if (cangkulan[m.chat].started) return m.reply("❌ Game sudah dimulai!");
 								cangkulan[m.chat].distributeCards();
+								cangkulan[m.chat].time = Date.now();
 								const sess = cangkulan[m.chat];
 								await m.reply(
 									`🃏 *GAME CANGKULAN DIMULAI!* ♦️\n\n` +
@@ -6301,6 +6420,7 @@ Select Bot Settings:
 									return m.reply(`❌ Kamu masih punya kartu suit *${session.startCard.suit}*!\n` + `Mainkan dulu sebelum minum.`);
 								}
 								const player = session.players.find((p) => p.id === m.sender);
+								session.time = Date.now();
 
 								if (session.deck.length > 0) {
 									const newCard = session.deck.shift();
@@ -6324,6 +6444,7 @@ Select Bot Settings:
 								if (!args[1]) return m.reply(`❌ Format: ${prefix + command} play <kartu>\nContoh: ${prefix + command} play 3♥️`);
 								if (session.submitCard.some((s) => s.id === m.sender) || session.skip.includes(m.sender)) return m.reply("❌ Kamu sudah bermain di ronde ini!");
 								const player = session.players.find((p) => p.id === m.sender);
+								session.time = Date.now();
 								const idx = player.cards.findIndex((c) => normalizeCard(c.rank + c.suit) === normalizeCard(args[1]));
 								if (idx === -1) return m.reply("❌ Kartu tidak valid atau tidak ada di tanganmu!");
 								const card = player.cards[idx];
@@ -6341,6 +6462,7 @@ Select Bot Settings:
 									}
 								}
 								player.cards.splice(idx, 1);
+								session.time = Date.now();
 								session.secondDeck.push(card);
 								session.submitCard.push({ id: m.sender, card });
 								await m.reply(`✅ Kamu memainkan *${card.rank}${card.suit}*`);
@@ -6445,14 +6567,14 @@ Select Bot Settings:
 								`🃏 *GAME CANGKULAN* ♦️\n\n` +
 									`*Cara Main:*\n` +
 									`Mainkan kartu dengan suit yang sama dengan Start Card.\n` +
-									`Tidak punya? Tekan Minum 🍺 — ambil kartu penalti & skip ronde.\n` +
+									`Tidak punya? Tekan Minum 🍺 — ambil kartu dari deck sampai cocok (jika deck kosong, skip ronde & rawan makan kartu meja).\n` +
 									`Pemain pertama yang habis kartunya menang!\n\n` +
 									`*Commands:*\n` +
 									`• \`${prefix + command} create\` — Buat room baru\n` +
 									`• \`${prefix + command} join\` — Gabung room\n` +
 									`• \`${prefix + command} start\` — Mulai game (host)\n` +
 									`• \`${prefix + command} play\` _kartu_ — Main kartu (cth: play 3♥️)\n` +
-									`• \`${prefix + command} minum\` — Minum & skip ronde\n` +
+									`• \`${prefix + command} minum\` — Ambil kartu dari deck (atau skip jika deck kosong)\n` +
 									`• \`${prefix + command} info\` — Info game & pemain\n` +
 									`• \`${prefix + command} deck\` — Info deck & ronde ini\n` +
 									`• \`${prefix + command} end\` — Hapus sesi (host)\n\n` +
