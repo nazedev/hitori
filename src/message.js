@@ -53,7 +53,7 @@ async function loadJimp() {
 
 const getEphemeralExpiration = (store, jid, ref) => ref?.expiration || ref?.metadata?.ephemeralDuration || store?.messages?.[jid]?.array?.slice(-1)[0]?.metadata?.ephemeralDuration || 0;
 
-const isBaileysId = (id) => (id ? ["BAE", "B1E", "B24E"].some((a) => id.startsWith(a) && [12, 16, 20, 40].includes(id.length)) || /(.)\1{5,}|[^0-9A-F]/.test(id) : false);
+const isBaileysId = (id) => (typeof id === "string" && id.length > 0 ? ["BAE", "B1E", "B24E"].some((a) => id.startsWith(a) && [12, 16, 20, 40].includes(id.length)) : false);
 
 const extractPrefix = (body) => {
 	if (!body) return "";
@@ -1592,13 +1592,7 @@ const isProtobufAnomaly = (msgInfo) => {
 	const ts = typeof msgInfo.messageTimestamp === "number" ? msgInfo.messageTimestamp : msgInfo.messageTimestamp?.low ? msgInfo.messageTimestamp.low : Number(msgInfo.messageTimestamp) || 0;
 	if (ts > 100000000000) return true;
 	const contextInfo = getMessageContextInfo(msgInfo.message);
-	if (contextInfo && (contextInfo.botMetadata || contextInfo.botMessageSecret)) return true;
-	const chatJid = msgInfo.key?.remoteJid || msgInfo.chat || "";
-	const isFromMe = msgInfo.key ? msgInfo.key.fromMe : msgInfo.fromMe;
-	if (chatJid.endsWith("@g.us") && !isFromMe) {
-		const hasDeviceList = !!contextInfo?.deviceListMetadata;
-		if (contextInfo && contextInfo.deviceListMetadataVersion && !hasDeviceList) return true;
-	}
+	if (contextInfo?.botMetadata) return true;
 	return false;
 };
 
@@ -1777,10 +1771,11 @@ async function Serialize(sock, msg, store) {
 			Object.defineProperty(m, "group", {
 				get() {
 					if (_group) return _group;
-					const p = m.metadata?.participants?.find((x) => x.id === m.sender || x.phoneNumber === m.sender || (m.key.participant && (x.id === m.key.participant || x.phoneNumber === m.key.participant)));
+					const senderTargets = extractParticipantJids([m.sender, m.key.participant, m.key.participantAlt, sock.findJidByLid?.(m.sender, store)]);
+					const p = m.metadata?.participants?.find((x) => matchesAnyJid(x, senderTargets));
 					const lbl = p?.label || m.metadata?.memberLabels?.[m.key.participant] || m.metadata?.memberLabels?.[m.sender] || undefined;
 					return (_group = {
-						admin: m.admins.find((a) => a.id === m.sender || a.phoneNumber === m.sender)?.admin,
+						admin: m.admins.find((a) => matchesAnyJid(a, senderTargets))?.admin,
 						label: lbl,
 					});
 				},
