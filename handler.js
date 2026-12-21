@@ -11,7 +11,7 @@ import { Chess } from "chess.js";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
 import { performance } from "perf_hooks";
-import { exec, execSync, execFile, execFileSync } from "child_process";
+import { exec, execFile, execFileSync } from "child_process";
 import { parsePhoneNumber } from "awesome-phonenumber";
 import baileys, { generateWAMessageContent, jidNormalizedUser, getContentType, areJidsSameUser } from "baileys";
 
@@ -111,6 +111,12 @@ function getPython3Command() {
 	}
 	_pythonCmd = null;
 	return null;
+}
+const unlinkSafe = (filePath) => (filePath ? fs.promises.unlink(filePath).catch(() => {}) : Promise.resolve());
+function getSessionDir() {
+	const p = global.database?.path || global.database?.url || "nazedev";
+	if (/^(mongodb|mysql|postgres|postgresql)(\+srv)?:\/\//i.test(p)) return null;
+	return ["temp", "clonebot", "backup", "node_modules"].includes(p.trim().toLowerCase()) ? "nazedev" : p;
 }
 let _badWordsCache = null;
 function getBadWordsLower() {
@@ -1935,7 +1941,7 @@ const sock = async (sock, m, store) => {
 									m.react("✅");
 								} else m.reply("Only Support video/audio/image/text");
 							} finally {
-								if (fs.existsSync(media)) fs.unlinkSync(media);
+								await unlinkSafe(media);
 							}
 						} else if (quoted.text) {
 							await sock.sendMessage(
@@ -2025,21 +2031,23 @@ const sock = async (sock, m, store) => {
 					if (!isCreator) return m.reply(global.mess.owner);
 					rotateBackups("./backup", 5);
 					switch (args[0]) {
-						case "all":
-							try {
-								fs.rmSync("./database/backup_all.tar.gz", { force: true });
-							} catch {}
+						case "all": {
 							let bekup = "./database/backup_all.tar.gz";
-							tarBackup("./", bekup)
-								.then(() => {
-									return m.reply({
-										document: fs.readFileSync(bekup),
-										mimetype: "application/gzip",
-										fileName: "backup_all.tar.gz",
-									});
-								})
-								.catch((e) => m.reply("Gagal backup: ", +e));
+							try {
+								await fs.promises.rm(bekup, { force: true });
+								await tarBackup("./", bekup);
+								await m.reply({
+									document: await fs.promises.readFile(bekup),
+									mimetype: "application/gzip",
+									fileName: "backup_all.tar.gz",
+								});
+							} catch (e) {
+								m.reply("Gagal backup: " + (e?.message || e));
+							} finally {
+								await unlinkSafe(bekup);
+							}
 							break;
+						}
 						case "auto":
 							if (/off|false/i.test(args[1])) {
 								set.autobackup = false;
@@ -2050,26 +2058,27 @@ const sock = async (sock, m, store) => {
 								m.reply("Sukses Mengaktifkan Auto Backup");
 							}
 							break;
-						case "session":
+						case "session": {
+							const sessionDir = getSessionDir();
+							if (!sessionDir) return m.reply("Session tersimpan di database remote (bukan folder lokal).");
+							const credsPath = path.join(sessionDir, "creds.json");
+							if (!fs.existsSync(credsPath)) return m.reply(`File session tidak ditemukan di ${credsPath}`);
 							await m.reply({
-								document: fs.readFileSync("./nazedev/creds.json"),
+								document: await fs.promises.readFile(credsPath),
 								mimetype: "application/json",
 								fileName: "creds.json",
 							});
 							break;
-						case "database":
+						}
+						case "database": {
 							let tglnya = new Date().toISOString().replace(/[:.]/g, "-");
-							let datanya = "./database/" + global.tempatDB;
-							if (global.tempatDB.startsWith("mongodb")) {
-								datanya = "./database/backup_database.json";
-								fs.writeFileSync(datanya, JSON.stringify(global.db, null, 2), "utf-8");
-							}
 							await m.reply({
-								document: fs.readFileSync(datanya),
+								document: Buffer.from(JSON.stringify(global.db, null, 2), "utf-8"),
 								mimetype: "application/json",
 								fileName: tglnya + "_database.json",
 							});
 							break;
+						}
 						default:
 							m.reply(
 								`*💾 BACKUP MENU*\n\n` +
@@ -2084,8 +2093,12 @@ const sock = async (sock, m, store) => {
 			case "getsession":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
+					const sessionDir = getSessionDir();
+					if (!sessionDir) return m.reply("Session tersimpan di database remote (bukan folder lokal).");
+					const credsPath = path.join(sessionDir, "creds.json");
+					if (!fs.existsSync(credsPath)) return m.reply(`File session tidak ditemukan di ${credsPath}`);
 					await m.reply({
-						document: fs.readFileSync("./nazedev/creds.json"),
+						document: await fs.promises.readFile(credsPath),
 						mimetype: "application/json",
 						fileName: "creds.json",
 					});
@@ -2095,26 +2108,26 @@ const sock = async (sock, m, store) => {
 			case "delsession":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					fs.readdir("./nazedev", async function (err, files) {
-						if (err) {
-							console.error("Unable to scan directory: " + err);
-							return m.reply("Unable to scan directory: " + err);
-						}
-						let filteredArray = await files.filter((item) => ["session-", "pre-key", "sender-key", "app-state"].some((ext) => item.startsWith(ext)));
-						let teks = `Terdeteksi ${filteredArray.length} Session file\n\n`;
-						if (filteredArray.length == 0) return m.reply(teks);
-						filteredArray.map(function (e, i) {
-							teks += i + 1 + `. ${e}\n`;
-						});
-						if (text && text == "true") {
-							let { key } = await m.reply("Menghapus Session File..");
-							await filteredArray.forEach(function (file) {
-								fs.unlinkSync("./nazedev/" + file);
-							});
-							sleep(2000);
-							m.reply("Berhasil Menghapus Semua Sampah Session", { edit: key });
-						} else m.reply(teks + `\nKetik _${prefix + command} true_\nUntuk Menghapus`);
+					const sessionDir = getSessionDir();
+					if (!sessionDir) return m.reply("Session tersimpan di database remote (bukan folder lokal).");
+					const files = await fs.promises.readdir(sessionDir).catch((err) => {
+						console.error("Unable to scan directory: " + err);
+						m.reply("Unable to scan directory: " + err);
+						return null;
 					});
+					if (!files) return;
+					let filteredArray = files.filter((item) => ["session-", "pre-key", "sender-key", "app-state"].some((ext) => item.startsWith(ext)));
+					let teks = `Terdeteksi ${filteredArray.length} Session file\n\n`;
+					if (filteredArray.length == 0) return m.reply(teks);
+					filteredArray.forEach((e, i) => {
+						teks += i + 1 + `. ${e}\n`;
+					});
+					if (text && text == "true") {
+						let { key } = await m.reply("Menghapus Session File..");
+						await Promise.all(filteredArray.map((file) => unlinkSafe(path.join(sessionDir, file))));
+						await sleep(2000);
+						await m.reply("Berhasil Menghapus Semua Sampah Session", { edit: key });
+					} else m.reply(teks + `\nKetik _${prefix + command} true_\nUntuk Menghapus`);
 				}
 				break;
 			case "deletesampah":
@@ -2123,26 +2136,24 @@ const sock = async (sock, m, store) => {
 			case "deltemp":
 				{
 					if (!isCreator) return m.reply(global.mess.owner);
-					fs.readdir("./database/temp", async function (err, files) {
-						if (err) {
-							console.error("Unable to scan directory: " + err);
-							return m.reply("Unable to scan directory: " + err);
-						}
-						let filteredArray = await files.filter((item) => ["gif", "png", "bin", "mp3", "mp4", "jpg", "webp", "webm", "opus", "jpeg"].some((ext) => item.endsWith(ext)));
-						let teks = `Terdeteksi ${filteredArray.length} Sampah file\n\n`;
-						if (filteredArray.length == 0) return m.reply(teks);
-						filteredArray.map(function (e, i) {
-							teks += i + 1 + `. ${e}\n`;
-						});
-						if (text && text == "true") {
-							let { key } = await m.reply("Menghapus Sampah File..");
-							await filteredArray.forEach(function (file) {
-								fs.unlinkSync("./database/temp/" + file);
-							});
-							sleep(2000);
-							m.reply("Berhasil Menghapus Semua Sampah", { edit: key });
-						} else m.reply(teks + `\nKetik _${prefix + command} true_\nUntuk Menghapus`);
+					const files = await fs.promises.readdir("./database/temp").catch((err) => {
+						console.error("Unable to scan directory: " + err);
+						m.reply("Unable to scan directory: " + err);
+						return null;
 					});
+					if (!files) return;
+					let filteredArray = files.filter((item) => ["gif", "png", "bin", "mp3", "mp4", "jpg", "webp", "webm", "opus", "jpeg"].some((ext) => item.endsWith(ext)));
+					let teks = `Terdeteksi ${filteredArray.length} Sampah file\n\n`;
+					if (filteredArray.length == 0) return m.reply(teks);
+					filteredArray.forEach((e, i) => {
+						teks += i + 1 + `. ${e}\n`;
+					});
+					if (text && text == "true") {
+						let { key } = await m.reply("Menghapus Sampah File..");
+						await Promise.all(filteredArray.map((file) => unlinkSafe(path.join("./database/temp", file))));
+						await sleep(2000);
+						await m.reply("Berhasil Menghapus Semua Sampah", { edit: key });
+					} else m.reply(teks + `\nKetik _${prefix + command} true_\nUntuk Menghapus`);
 				}
 				break;
 			case "setmessbot":
@@ -3583,7 +3594,7 @@ const sock = async (sock, m, store) => {
 							const message = await generateWAMessageContent({ video: { url: media } }, { upload: sock.waUploadToServer });
 							await sock.relayMessage(m.chat, { ptvMessage: message.videoMessage }, {});
 						} finally {
-							if (fs.existsSync(media)) fs.unlinkSync(media);
+							await unlinkSafe(media);
 						}
 					} else m.reply("Reply Video Yang Mau Di Ubah Ke PTV Message!");
 				}
@@ -3616,10 +3627,10 @@ const sock = async (sock, m, store) => {
 					let anu;
 					try {
 						anu = await fetchApi("/tools/tts", { text }, { stream: true });
-						m.reply({ audio: { url: anu }, ptt: true, mimetype: "audio/mpeg" });
+						await m.reply({ audio: { url: anu }, ptt: true, mimetype: "audio/mpeg" });
 						setLimit(m, db);
 					} finally {
-						if (anu && fs.existsSync(anu)) fs.unlinkSync(anu);
+						await unlinkSafe(anu);
 					}
 				}
 				break;
@@ -3657,7 +3668,7 @@ const sock = async (sock, m, store) => {
 						await m.reply({ image: { url: anu }, caption: "Nih Bro" });
 						setLimit(m, db);
 					} finally {
-						if (anu && fs.existsSync(anu)) fs.unlinkSync(anu);
+						await unlinkSafe(anu);
 					}
 				}
 				break;
@@ -3672,17 +3683,17 @@ const sock = async (sock, m, store) => {
 						let media = await sock.downloadAndSaveMediaMessage(qmsg);
 						try {
 							const form = new FormData();
-							form.append("buffer", new Blob([fs.readFileSync(media)], { type: "image/jpeg" }), "image.jpg");
+							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
 							hasil = await fetchApi("/tools/remini", form, { stream: true });
 							await m.reply({
 								image: { url: hasil },
 								caption: global.mess.done,
 							});
 							setLimit(m, db);
-							if (media && fs.existsSync(media)) fs.unlinkSync(media);
-							if (hasil && fs.existsSync(hasil)) fs.unlinkSync(hasil);
+							await unlinkSafe(media);
+							await unlinkSafe(hasil);
 						} catch (e) {
-							if (hasil && fs.existsSync(hasil)) fs.unlinkSync(hasil);
+							await unlinkSafe(hasil);
 							let ran = `./database/temp/${getRandom(".jpg")}`;
 							const scaleFactor = isNaN(parseInt(text)) ? 4 : parseInt(text) < 10 ? parseInt(text) : 4;
 							exec(`ffmpeg -i "${media}" -vf "scale=iw*${scaleFactor}:ih*${scaleFactor}:flags=lanczos" -q:v 1 "${ran}"`, async (err, stderr, stdout) => {
@@ -3693,8 +3704,8 @@ const sock = async (sock, m, store) => {
 								} catch (e) {
 									console.log(e);
 								} finally {
-									if (ran && fs.existsSync(ran)) fs.unlinkSync(ran);
-									if (media && fs.existsSync(media)) fs.unlinkSync(media);
+									await unlinkSafe(ran);
+									await unlinkSafe(media);
 								}
 							});
 						}
@@ -3711,7 +3722,7 @@ const sock = async (sock, m, store) => {
 						let media = await sock.downloadAndSaveMediaMessage(qmsg);
 						try {
 							const form = new FormData();
-							form.append("buffer", new Blob([fs.readFileSync(media)], { type: "image/jpeg" }), "image.jpg");
+							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
 							hasil = await fetchApi("/tools/recolor", form, { stream: true });
 							await m.reply({
 								image: { url: hasil },
@@ -3719,8 +3730,8 @@ const sock = async (sock, m, store) => {
 							});
 							setLimit(m, db);
 						} finally {
-							if (hasil && fs.existsSync(hasil)) fs.unlinkSync(hasil);
-							if (media && fs.existsSync(media)) fs.unlinkSync(media);
+							await unlinkSafe(hasil);
+							await unlinkSafe(media);
 						}
 					} else m.reply(`Kirim/Reply Gambar dengan format\nExample: ${prefix + command}`);
 				}
@@ -3735,7 +3746,7 @@ const sock = async (sock, m, store) => {
 						try {
 							const form = new FormData();
 							form.append("style", "superblack");
-							form.append("buffer", new Blob([fs.readFileSync(media)], { type: "image/jpeg" }), "image.jpg");
+							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
 							hasil = await fetchApi("/create/skin-tone", form, {
 								stream: true,
 							});
@@ -3745,8 +3756,8 @@ const sock = async (sock, m, store) => {
 							});
 							setLimit(m, db);
 						} finally {
-							if (hasil && fs.existsSync(hasil)) fs.unlinkSync(hasil);
-							if (media && fs.existsSync(media)) fs.unlinkSync(media);
+							await unlinkSafe(hasil);
+							await unlinkSafe(media);
 						}
 					} else m.reply(`Kirim/Reply Gambar dengan format\nExample: ${prefix + command}`);
 				}
@@ -3762,7 +3773,7 @@ const sock = async (sock, m, store) => {
 						await m.reply({ image: { url: hasil }, caption: global.mess.done });
 						setLimit(m, db);
 					} finally {
-						if (hasil && fs.existsSync(hasil)) fs.unlinkSync(hasil);
+						await unlinkSafe(hasil);
 					}
 				}
 				break;
@@ -3909,7 +3920,7 @@ const sock = async (sock, m, store) => {
 						await m.reply({ image: { url: res }, caption: global.mess.done });
 						setLimit(m, db);
 					} finally {
-						if (res && fs.existsSync(res)) fs.unlinkSync(res);
+						await unlinkSafe(res);
 					}
 				}
 				break;
@@ -3977,8 +3988,8 @@ const sock = async (sock, m, store) => {
 							});
 							setLimit(m, db);
 						} finally {
-							if (mediaPath && fs.existsSync(mediaPath)) fs.unlinkSync(mediaPath);
-							if (quotedMediaPath && fs.existsSync(quotedMediaPath)) fs.unlinkSync(quotedMediaPath);
+							await unlinkSafe(mediaPath);
+							await unlinkSafe(quotedMediaPath);
 						}
 					} catch (e) {
 						console.log(e);
@@ -4016,14 +4027,17 @@ const sock = async (sock, m, store) => {
 					m.react("⏳");
 					const teks = (m.quoted ? m.quoted.text : text).split(" ");
 					if (teks.length >= 200) return m.reply("Max 200 Length!");
+					const safeSender = m.sender.split("@")[0].replace(/[^a-zA-Z0-9_-]/g, "") || "user";
+					const baseName = `${Date.now()}-${safeSender}`;
 					const tempDir = path.join(process.cwd(), "database/temp");
 					const framePaths = [];
-					const fileListPath = path.join(tempDir, `${time + "-" + m.sender}.txt`);
-					const outputVideoPath = path.join(tempDir, `${time + "-" + m.sender}-output.mp4`);
+					const fileListPath = path.join(tempDir, `${baseName}.txt`);
+					const outputVideoPath = path.join(tempDir, `${baseName}-output.mp4`);
 					try {
+						await fs.promises.mkdir(tempDir, { recursive: true });
 						for (let i = 0; i < teks.length; i++) {
 							const currentText = teks.slice(0, i + 1).join(" ");
-							const framePath = path.join(tempDir, `${time + "-" + m.sender + i}.mp4`);
+							const framePath = path.join(tempDir, `${baseName}-${i}.mp4`);
 							try {
 								let res = await fetchApi("/create/brat2", { text: currentText }, { stream: framePath });
 								framePaths.push(res);
@@ -4032,15 +4046,17 @@ const sock = async (sock, m, store) => {
 								framePaths.push(res);
 							}
 						}
+						if (framePaths.length === 0) return m.reply(global.mess.fail);
+						const escapeConcatPath = (p) => p.replace(/\\/g, "/").replace(/'/g, "'\\''");
 						let fileListContent = "";
 						for (let i = 0; i < framePaths.length; i++) {
-							fileListContent += `file '${framePaths[i]}'\n`;
+							fileListContent += `file '${escapeConcatPath(framePaths[i])}'\n`;
 							fileListContent += `duration 0.5\n`;
 						}
-						fileListContent += `file '${framePaths[framePaths.length - 1]}'\n`;
+						fileListContent += `file '${escapeConcatPath(framePaths[framePaths.length - 1])}'\n`;
 						fileListContent += `duration 3\n`;
-						fs.writeFileSync(fileListPath, fileListContent);
-						execSync(`ffmpeg -y -f concat -safe 0 -i "${fileListPath}" -vf 'fps=30' -c:v libx264 -preset veryfast -pix_fmt yuv420p -t 00:00:10 "${outputVideoPath}"`);
+						await fs.promises.writeFile(fileListPath, fileListContent);
+						await execFileAsync("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", fileListPath, "-vf", "fps=30", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-t", "00:00:10", outputVideoPath], { timeout: 120000 });
 						await sock.sendAsSticker(m.chat, outputVideoPath, m, {
 							packname,
 							author,
@@ -4050,11 +4066,7 @@ const sock = async (sock, m, store) => {
 						console.log(e);
 						m.reply(global.mess.fail);
 					} finally {
-						framePaths.forEach((filePath) => {
-							if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-						});
-						if (fs.existsSync(fileListPath)) fs.unlinkSync(fileListPath);
-						if (fs.existsSync(outputVideoPath)) fs.unlinkSync(outputVideoPath);
+						await Promise.all([...framePaths.map(unlinkSafe), unlinkSafe(fileListPath), unlinkSafe(outputVideoPath)]);
 					}
 				}
 				break;
@@ -4067,13 +4079,13 @@ const sock = async (sock, m, store) => {
 						let media = await sock.downloadAndSaveMediaMessage(qmsg);
 						try {
 							const form = new FormData();
-							form.append("buffer", new Blob([fs.readFileSync(media)], { type: "image/jpeg" }), "image.jpg");
+							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
 							hasil = await fetchApi("/create/wasted", form, { stream: true });
 							await sock.sendMedia(m.chat, hasil, "", "Nih Bro", m);
 							setLimit(m, db);
 						} finally {
-							if (hasil && fs.existsSync(hasil)) fs.unlinkSync(hasil);
-							if (media && fs.existsSync(media)) fs.unlinkSync(media);
+							await unlinkSafe(hasil);
+							await unlinkSafe(media);
 						}
 					} else m.reply(global.mess.media);
 				}
@@ -4088,15 +4100,15 @@ const sock = async (sock, m, store) => {
 						let media = await sock.downloadAndSaveMediaMessage(qmsg);
 						try {
 							const form = new FormData();
-							form.append("buffer", new Blob([fs.readFileSync(media)], { type: "image/jpeg" }), "image.jpg");
+							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
 							hasil = await fetchApi("/create/triggered", form, {
 								stream: true,
 							});
 							await sock.sendMedia(m.chat, hasil, "", global.mess.done, m);
 							setLimit(m, db);
 						} finally {
-							if (hasil && fs.existsSync(hasil)) fs.unlinkSync(hasil);
-							if (media && fs.existsSync(media)) fs.unlinkSync(media);
+							await unlinkSafe(hasil);
+							await unlinkSafe(media);
 						}
 					} else m.reply(global.mess.media);
 				}
@@ -4249,7 +4261,7 @@ const sock = async (sock, m, store) => {
 								PImage.encodeJPEGToStream(canvas, outStream).then(resolve).catch(reject);
 							});
 
-							const imageBuffer = fs.readFileSync(outputImg);
+							const imageBuffer = await fs.promises.readFile(outputImg);
 							await m.reply({
 								image: imageBuffer,
 								caption: "Jangan Malas Lord. Jadilah siswa yang rajin ಠ_ಠ",
@@ -4259,7 +4271,7 @@ const sock = async (sock, m, store) => {
 							console.error(error);
 							m.reply(mess.error);
 						} finally {
-							if (fs.existsSync(outputImg)) fs.unlinkSync(outputImg);
+							await unlinkSafe(outputImg);
 						}
 					}
 				}
@@ -4303,8 +4315,8 @@ const sock = async (sock, m, store) => {
 										mimetype: "audio/mpeg",
 									});
 								} finally {
-									if (fs.existsSync(media)) fs.unlinkSync(media);
-									if (fs.existsSync(ran)) fs.unlinkSync(ran);
+									await unlinkSafe(media);
+									await unlinkSafe(ran);
 								}
 							});
 						} else m.reply(`Balas audio yang ingin diubah dengan caption *${prefix + command}*`);
