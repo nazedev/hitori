@@ -13,8 +13,19 @@ import { GroupParticipantsUpdate, MessagesUpsert, Solving, updateLidMapping } fr
 global.client = {};
 const msgRetryCounterCache = new NodeCache({ stdTTL: 60 * 60, useClones: false });
 const WAConnection = baileys.default || baileys.makeWASocket || baileys;
+const cloneReconnectTimers = new Map();
+const cloneReconnectAttempts = new Map();
+
+function clearCloneReconnect(from) {
+	const timer = cloneReconnectTimers.get(from);
+	if (timer) {
+		clearTimeout(timer);
+		cloneReconnectTimers.delete(from);
+	}
+}
 
 async function CloneBot(sock, from, m, store) {
+	clearCloneReconnect(from);
 	const cloneStore = {
 		contacts: {},
 		presences: {},
@@ -132,7 +143,7 @@ async function CloneBot(sock, from, m, store) {
 				}
 				if (connection === "close") {
 					if (!client[from]) return;
-					const reason = new Boom(lastDisconnect?.error)?.output.statusCode;
+					const reason = new Boom(lastDisconnect?.error)?.output?.statusCode;
 					console.log(reason);
 					if (reason === DisconnectReason.loggedOut) {
 						m.reply("Scan again and Run...");
@@ -143,7 +154,17 @@ async function CloneBot(sock, from, m, store) {
 					} else if (reason === DisconnectReason.multideviceMismatch) {
 						m.reply("Scan again...");
 						StopCloneBot(sock, from, m);
+					} else if (reason === DisconnectReason.connectionReplaced) {
+						m.reply("Session digantikan di perangkat lain.");
+						StopCloneBot(sock, from, m);
 					} else {
+						const attempts = (cloneReconnectAttempts.get(from) || 0) + 1;
+						cloneReconnectAttempts.set(from, attempts);
+						if ((reason === DisconnectReason.badSession && attempts > 3) || attempts > 10) {
+							m.reply(reason === DisconnectReason.badSession ? "Session rusak, silakan pairing ulang." : "Gagal terhubung kembali setelah beberapa percobaan.");
+							StopCloneBot(sock, from, m);
+							return;
+						}
 						try {
 							client[from]?.ev?.removeAllListeners?.();
 						} catch {}
@@ -153,12 +174,19 @@ async function CloneBot(sock, from, m, store) {
 						try {
 							client[from]?.end?.();
 						} catch {}
-						setTimeout(() => {
+						if (cloneReconnectTimers.has(from)) return;
+						const delayMs = Math.min(30000, 3000 * Math.pow(1.5, attempts - 1)) + Math.floor(Math.random() * 1000);
+						const timer = setTimeout(() => {
+							cloneReconnectTimers.delete(from);
+							if (!client[from]) return;
 							CloneBot(sock, from, m, store);
-						}, 3000);
+						}, delayMs);
+						cloneReconnectTimers.set(from, timer);
 					}
 				}
 				if (connection == "open") {
+					clearCloneReconnect(from);
+					cloneReconnectAttempts.delete(from);
 					let botNumber = await client[from].decodeJid(client[from].user.id);
 					if (typeof global.db?.set?.[botNumber]?.public === "boolean") {
 						client[from].public = global.db.set[botNumber].public;
@@ -280,6 +308,8 @@ async function CloneBot(sock, from, m, store) {
 }
 
 async function StopCloneBot(sock, from, m) {
+	clearCloneReconnect(from);
+	cloneReconnectAttempts.delete(from);
 	if (!Object.keys(client).includes(from)) {
 		return sock.sendMessage(m.chat, { text: "Anda Tidak Sedang clonebot!" }, { quoted: m });
 	}
@@ -292,7 +322,7 @@ async function StopCloneBot(sock, from, m) {
 	}
 	delete client[from];
 	try {
-		fs.rmSync(`./database/clonebot/${from}`, { recursive: true, force: true });
+		await fs.promises.rm(`./database/clonebot/${from}`, { recursive: true, force: true });
 	} catch (e) {
 		console.log(chalk.yellow(`[CLONEBOT] Notice: Could not remove directory on Windows: ${e.message}`));
 	}
