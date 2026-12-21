@@ -1005,7 +1005,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 		const { msg, mime, messageType } = prepareDownloadTarget(message);
 		const ext = mime.split("/")[1]?.split(";")[0] || "bin";
 		const dir = path.join(__dirname, "../database/temp");
-		if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+		await fs.promises.mkdir(dir, { recursive: true });
 
 		const randomName = crypto.randomBytes(6).readUIntLE(0, 6).toString(36);
 		const trueFileName = attachExtension ? path.join(dir, `${filename || randomName}.${ext}`) : path.join(dir, filename || randomName);
@@ -1017,9 +1017,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 				try {
 					writeStream.destroy();
 				} catch {}
-				try {
-					if (fs.existsSync(trueFileName)) fs.unlinkSync(trueFileName);
-				} catch {}
+				fs.promises.unlink(trueFileName).catch(() => {});
 				reject(err);
 			};
 			stream.on("error", cleanup);
@@ -1036,7 +1034,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 		let isTemp = false;
 
 		const dir = path.join(__dirname, "../database/temp");
-		if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+		await fs.promises.mkdir(dir, { recursive: true });
 		const randomName = crypto.randomBytes(6).readUIntLE(0, 6).toString(36);
 
 		if (Buffer.isBuffer(PATH)) {
@@ -1044,7 +1042,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 			mime = type.mime;
 			ext = type.ext;
 			filename = path.join(dir, `${randomName}.${ext}`);
-			fs.writeFileSync(filename, PATH);
+			await fs.promises.writeFile(filename, PATH);
 			isTemp = true;
 		} else if (/^data:.*?\/.*?;base64,/i.test(PATH)) {
 			const buffer = Buffer.from(PATH.split(",")[1], "base64");
@@ -1052,10 +1050,10 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 			mime = type.mime;
 			ext = type.ext;
 			filename = path.join(dir, `${randomName}.${ext}`);
-			fs.writeFileSync(filename, buffer);
+			await fs.promises.writeFile(filename, buffer);
 			isTemp = true;
 		} else if (typeof PATH === "string" && /^https?:\/\//.test(PATH)) {
-			const res = await fetch(PATH);
+			const res = await fetch(PATH, { signal: AbortSignal.timeout(60000) });
 			if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
 			mime = res.headers.get("content-type") || "application/octet-stream";
 			ext = mime.split("/")[1]?.split(";")[0] || "tmp";
@@ -1068,9 +1066,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 					try {
 						writeStream.destroy();
 					} catch {}
-					try {
-						if (fs.existsSync(filename)) fs.unlinkSync(filename);
-					} catch {}
+					fs.promises.unlink(filename).catch(() => {});
 					reject(err);
 				};
 				webStream.on("error", cleanup);
@@ -1079,7 +1075,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 				webStream.pipe(writeStream);
 			});
 			isTemp = true;
-		} else if (typeof PATH === "string" && fs.existsSync(PATH)) {
+		} else if (typeof PATH === "string" && (await fs.promises.access(PATH).then(() => true, () => false))) {
 			const type = (await fileTypeFromFile(PATH)) || { mime, ext };
 			mime = type.mime;
 			ext = type.ext;
@@ -1099,7 +1095,16 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 			streamData = media;
 			if (!mimeType) mimeType = "image/jpeg";
 		} else {
-			const buff = Buffer.isBuffer(media) ? media : /^data:.*?\/.*?;base64,/i.test(media) ? Buffer.from(media.split(",")[1], "base64") : /^https?:\/\//.test(media) ? await getBuffer(media) : fs.existsSync(media) ? fs.readFileSync(media) : Buffer.alloc(0);
+			let buff = Buffer.alloc(0);
+			if (Buffer.isBuffer(media)) {
+				buff = media;
+			} else if (typeof media === "string" && /^data:.*?\/.*?;base64,/i.test(media)) {
+				buff = Buffer.from(media.split(",")[1], "base64");
+			} else if (typeof media === "string" && /^https?:\/\//.test(media)) {
+				buff = await getBuffer(media);
+			} else if (typeof media === "string") {
+				buff = await fs.promises.readFile(media).catch(() => Buffer.alloc(0));
+			}
 			streamData = Readable.from(buff);
 			if (!mimeType) {
 				const type = await fileTypeFromBuffer(buff);
@@ -1142,9 +1147,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 			}
 			return await sock.sendMessage(jid, { [type]: { url: pathFile }, caption, mimetype, fileName, ...options }, { quoted, ephemeralExpiration: getEphemeralExpiration(store, jid, quoted), ...options });
 		} finally {
-			filesToDelete.forEach((file) => {
-				if (fs.existsSync(file)) fs.unlinkSync(file);
-			});
+			await Promise.all(filesToDelete.map((file) => fs.promises.unlink(file).catch(() => {})));
 		}
 	};
 
