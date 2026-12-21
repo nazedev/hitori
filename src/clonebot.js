@@ -39,7 +39,7 @@ async function CloneBot(sock, from, m, store) {
 
 			const getMessage = async (key) => {
 				const msg = cloneStore.loadMessage(key.remoteJid, key.id);
-				return msg?.message || "";
+				return msg?.message || undefined;
 			};
 
 			client[from] = WAConnection(
