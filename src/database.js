@@ -65,7 +65,7 @@ const serializeDbData = (data, name, stripId = false) => {
 
 // [MONGO]
 class MongoDB {
-	constructor(url = global.tempatDB, name = "database", options = { serverSelectionTimeoutMS: 5000 }) {
+	constructor(url = "", name = "database", options = { serverSelectionTimeoutMS: 5000, socketTimeoutMS: 30000, maxPoolSize: 10 }) {
 		this.url = url;
 		this.name = name;
 		this._model = null;
@@ -108,19 +108,35 @@ class MongoDB {
 				try {
 					console.log(`🔄 Attempting to connect to MongoDB (${this.name})... (Attempt ${6 - retries}/5)`);
 					if (!this.conn || this.conn.readyState === 0) {
+						if (this.conn) {
+							try {
+								this.conn.removeAllListeners();
+								await this.conn.close().catch(() => {});
+							} catch {}
+							this.conn = null;
+							this._model = null;
+						}
 						const useSsl = isSslEnabled(this.name, this.url);
 						const { useNewUrlParser, useUnifiedTopology, useCreateIndex, useFindAndModify, ...safeOptions } = this.options || {};
 						const mongoOpts = {
+							serverSelectionTimeoutMS: 5000,
+							socketTimeoutMS: 30000,
+							maxPoolSize: 10,
 							...safeOptions,
 							...(useSsl ? { ssl: true, tls: true, tlsAllowInvalidCertificates: false } : {}),
 						};
 						this.conn = await mongoose.createConnection(this.url, mongoOpts).asPromise();
+						this.conn.on("error", () => {});
 						this.conn.on("disconnected", async () => {
 							if (this.isReconnecting || this._closed) return;
 							this.isReconnecting = true;
 							console.warn(`❗ MongoDB connection lost (${this.name}). Attempting to reconnect in 5 seconds...`);
-							await new Promise((resolve) => setTimeout(resolve, 5000));
-							await this.connect().catch(() => {});
+							try {
+								await new Promise((resolve) => setTimeout(resolve, 5000));
+								if (!this._closed) await this.connect().catch(() => {});
+							} finally {
+								this.isReconnecting = false;
+							}
 						});
 					}
 					this._ensureModel(mongoose);
@@ -205,16 +221,27 @@ class SqlDB {
 						typeof this.url === "string"
 							? {
 									uri: this.url,
+									connectTimeout: 5000,
+									connectionLimit: 10,
+									waitForConnections: true,
+									enableKeepAlive: true,
+									keepAliveInitialDelay: 10000,
 									...(useSsl ? { ssl: { minVersion: "TLSv1.2", rejectUnauthorized: true } } : {}),
 								}
 							: this.url;
-					this.client = mysql.createPool(poolConfig);
-					await this.client.execute(`
-						CREATE TABLE IF NOT EXISTS \`${this.name}\` (
-							id INT AUTO_INCREMENT PRIMARY KEY,
-							data JSON NOT NULL
-						);
-					`);
+					const pool = mysql.createPool(poolConfig);
+					try {
+						await pool.execute(`
+							CREATE TABLE IF NOT EXISTS \`${this.name}\` (
+								id INT AUTO_INCREMENT PRIMARY KEY,
+								data JSON NOT NULL
+							);
+						`);
+					} catch (err) {
+						await pool.end().catch(() => {});
+						throw err;
+					}
+					this.client = pool;
 					this.queryClient = async (sql, params) => this.client.execute(sql, params);
 				} else {
 					let Pool;
@@ -226,17 +253,28 @@ class SqlDB {
 					}
 					const useSsl = isSslEnabled(this.name, this.url);
 					const cleanUrl = typeof this.url === "string" ? this.url.replace(/([?&])sslmode=[^&]+(&|$)/i, "$1").replace(/[?&]$/, "") : this.url;
-					this.client = new Pool({
+					const pool = new Pool({
 						connectionString: cleanUrl,
+						connectionTimeoutMillis: 5000,
+						idleTimeoutMillis: 30000,
+						query_timeout: 30000,
+						max: 10,
 						...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
 					});
-					await this.client.query("SELECT 1");
-					await this.client.query(`
-						CREATE TABLE IF NOT EXISTS ${this.name} (
-							id SERIAL PRIMARY KEY,
-							data JSONB NOT NULL
-						);
-					`);
+					pool.on("error", () => {});
+					try {
+						await pool.query("SELECT 1");
+						await pool.query(`
+							CREATE TABLE IF NOT EXISTS ${this.name} (
+								id SERIAL PRIMARY KEY,
+								data JSONB NOT NULL
+							);
+						`);
+					} catch (err) {
+						await pool.end().catch(() => {});
+						throw err;
+					}
+					this.client = pool;
 					this.queryClient = async (sql, params) => this.client.query(sql, params);
 				}
 				console.log("✅ Successfully connected to SQL Database.");
@@ -298,7 +336,7 @@ class SqlDB {
 
 // [JSON]
 class JsonDB {
-	constructor(file = global.tempatDB || "database.json", name = "database") {
+	constructor(file = "database.json", name = "database") {
 		if (typeof file === "string" && !file.endsWith(".json")) {
 			file = file + ".json";
 		}
@@ -388,9 +426,9 @@ class JsonDB {
 			const timeToWait = Math.max(0, Math.min(delay, maxWait - timeSinceFirst));
 
 			if (timeToWait === 0) {
-				this.flush();
+				this.flush().catch(() => {});
 			} else {
-				this.debounceTimer = setTimeout(() => this.flush(), timeToWait);
+				this.debounceTimer = setTimeout(() => this.flush().catch(() => {}), timeToWait);
 			}
 		});
 	};
@@ -406,6 +444,8 @@ class JsonDB {
 
 	_doWrite = async () => {
 		this.isWriting = true;
+		let tmpFile = null;
+		let renamed = false;
 		try {
 			const dirname = path.dirname(this.file);
 			if (!(await this._fileExists(dirname))) {
@@ -420,9 +460,8 @@ class JsonDB {
 			}
 			if (Object.keys(this.data).length > 0) {
 				const safeData = serializeDbData(this.data, this.name, false);
-				const tmpFile = `${this.file}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
+				tmpFile = `${this.file}.tmp.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
 				await fs.promises.writeFile(tmpFile, safeData, "utf-8");
-				let renamed = false;
 				for (let i = 0; i < 5; i++) {
 					try {
 						await fs.promises.rename(tmpFile, this.file);
@@ -435,9 +474,11 @@ class JsonDB {
 				if (!renamed) {
 					await fs.promises.copyFile(tmpFile, this.file);
 					await fs.promises.unlink(tmpFile).catch(() => {});
+					renamed = true;
 				}
 			}
 		} catch (e) {
+			if (tmpFile && !renamed) await fs.promises.unlink(tmpFile).catch(() => {});
 			console.error("❌ Write Database failed: ", e);
 		} finally {
 			this.isWriting = false;
@@ -465,7 +506,9 @@ class JsonDB {
 				await this._doWrite();
 			} while (this.writePending);
 		};
-		this._currentWritePromise = runLoop();
+		this._currentWritePromise = runLoop().finally(() => {
+			this._currentWritePromise = null;
+		});
 		await this._currentWritePromise;
 	};
 
@@ -712,14 +755,18 @@ const groupMetadataTimers = {};
 function scheduleGroupMetaRefresh(sock, store, chatId) {
 	clearTimeout(groupMetadataTimers[chatId]);
 	groupMetadataTimers[chatId] = setTimeout(async () => {
-		const fetched = await sock.groupMetadata(chatId).catch(() => null);
-		if (fetched?.participants?.length) {
-			const prevLabels = store.groupMetadata?.[chatId]?.memberLabels;
-			store.groupMetadata[chatId] = prevLabels ? { ...fetched, memberLabels: prevLabels } : fetched;
-			sock.updateLidMapping?.(fetched.participants);
+		try {
+			const fetched = await sock.groupMetadata(chatId).catch(() => null);
+			if (fetched?.participants?.length) {
+				const prevLabels = store.groupMetadata?.[chatId]?.memberLabels;
+				store.groupMetadata[chatId] = prevLabels ? { ...fetched, memberLabels: prevLabels } : fetched;
+				sock.updateLidMapping?.(fetched.participants);
+			}
+		} finally {
+			delete groupMetadataTimers[chatId];
 		}
-		delete groupMetadataTimers[chatId];
 	}, 5000);
+	groupMetadataTimers[chatId].unref?.();
 }
 
 async function GroupUpdate(sock, m, store) {
@@ -822,7 +869,7 @@ async function GroupUpdate(sock, m, store) {
 				return !keys.some((k) => targetSet.has(k));
 			});
 		}
-	} else {
+	} else if (type !== 2) {
 		console.log({
 			messageStubType: m.messageStubType,
 			type,
