@@ -365,11 +365,9 @@ async function startNazeBot() {
 	const getMessage = async (key) => {
 		if (global.store) {
 			const msg = await global.loadMessage(key.remoteJid, key.id);
-			return msg?.message || "";
+			return msg?.message || undefined;
 		}
-		return {
-			conversation: "Halo Saya Naze Bot",
-		};
+		return undefined;
 	};
 
 	const sock = WAConnection(
