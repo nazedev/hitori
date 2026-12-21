@@ -21,6 +21,7 @@ const getSessionName = (sessionPath) => "nazedev_" + crypto.createHash("md5").up
 
 const _authBackends = new Map();
 const _authBackendPending = new Map();
+const _sanitizedFolders = new Set();
 
 const getAuthBackend = async (sessionPath) => {
 	const dialect = detectDialect(sessionPath);
@@ -28,6 +29,10 @@ const getAuthBackend = async (sessionPath) => {
 	const cacheKey = `${dialect}|${sessionPath}`;
 	const existing = _authBackends.get(cacheKey);
 	if (existing && (!existing.isAlive || existing.isAlive())) return existing;
+	if (existing) {
+		_authBackends.delete(cacheKey);
+		existing.close?.();
+	}
 	if (_authBackendPending.has(cacheKey)) return _authBackendPending.get(cacheKey);
 
 	const initPromise = (async () => {
@@ -43,9 +48,12 @@ const getAuthBackend = async (sessionPath) => {
 			const mongoConn = await mongoose
 				.createConnection(sessionPath, {
 					serverSelectionTimeoutMS: 5000,
+					socketTimeoutMS: 30000,
+					maxPoolSize: 10,
 					...(useSsl ? { ssl: true, tls: true, tlsAllowInvalidCertificates: false } : {}),
 				})
 				.asPromise();
+			mongoConn.on("error", () => {});
 			const schema = new mongoose.Schema({
 				identifier: { type: String, required: true },
 				session: { type: String, required: true },
@@ -93,19 +101,28 @@ const getAuthBackend = async (sessionPath) => {
 				typeof sessionPath === "string"
 					? {
 							uri: sessionPath,
-							connectTimeout: 3000,
+							connectTimeout: 5000,
+							connectionLimit: 10,
+							waitForConnections: true,
+							enableKeepAlive: true,
+							keepAliveInitialDelay: 10000,
 							...(useSsl ? { ssl: { minVersion: "TLSv1.2", rejectUnauthorized: true } } : {}),
 						}
 					: sessionPath;
 			const pool = mysql.createPool(poolConfig);
-			await pool.execute(`
-				CREATE TABLE IF NOT EXISTS \`baileys_auth\` (
-					session VARCHAR(40) NOT NULL,
-					identifier VARCHAR(100) NOT NULL,
-					value MEDIUMTEXT DEFAULT NULL,
-					UNIQUE KEY idx_unique (session, identifier)
-				);
-			`);
+			try {
+				await pool.execute(`
+					CREATE TABLE IF NOT EXISTS \`baileys_auth\` (
+						session VARCHAR(40) NOT NULL,
+						identifier VARCHAR(100) NOT NULL,
+						value MEDIUMTEXT DEFAULT NULL,
+						UNIQUE KEY idx_unique (session, identifier)
+					);
+				`);
+			} catch (err) {
+				await pool.end().catch(() => {});
+				throw err;
+			}
 			const upsertSql = "INSERT INTO `baileys_auth` (session, identifier, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = ?";
 			const backend = {
 				dialect,
@@ -146,18 +163,27 @@ const getAuthBackend = async (sessionPath) => {
 		const cleanUrl = typeof sessionPath === "string" ? sessionPath.replace(/([?&])sslmode=[^&]+(&|$)/i, "$1").replace(/[?&]$/, "") : sessionPath;
 		const pool = new Pool({
 			connectionString: cleanUrl,
-			connectionTimeoutMillis: 3000,
+			connectionTimeoutMillis: 5000,
+			idleTimeoutMillis: 30000,
+			query_timeout: 30000,
+			max: 10,
 			...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
 		});
-		await pool.query("SELECT 1");
-		await pool.query(`
-			CREATE TABLE IF NOT EXISTS baileys_auth (
-				session VARCHAR(40) NOT NULL,
-				identifier VARCHAR(100) NOT NULL,
-				value TEXT DEFAULT NULL,
-				UNIQUE (session, identifier)
-			);
-		`);
+		pool.on("error", () => {});
+		try {
+			await pool.query("SELECT 1");
+			await pool.query(`
+				CREATE TABLE IF NOT EXISTS baileys_auth (
+					session VARCHAR(40) NOT NULL,
+					identifier VARCHAR(100) NOT NULL,
+					value TEXT DEFAULT NULL,
+					UNIQUE (session, identifier)
+				);
+			`);
+		} catch (err) {
+			await pool.end().catch(() => {});
+			throw err;
+		}
 		const upsertSql = "INSERT INTO baileys_auth (session, identifier, value) VALUES ($1, $2, $3) ON CONFLICT (session, identifier) DO UPDATE SET value = $3";
 		const backend = {
 			dialect,
@@ -198,10 +224,33 @@ export const closeAuthConnections = async () => {
 	await Promise.all(backends.map((b) => b.close?.().catch(() => {})));
 };
 
+const sanitizeLocalLidMappings = async (folder) => {
+	const resolved = path.resolve(folder);
+	if (_sanitizedFolders.has(resolved)) return;
+	_sanitizedFolders.add(resolved);
+	try {
+		const files = await fs.promises.readdir(folder);
+		for (const f of files) {
+			if (!f.startsWith("lid-mapping-") || !f.endsWith(".json")) continue;
+			const fullPath = path.join(folder, f);
+			try {
+				const raw = await fs.promises.readFile(fullPath, "utf-8");
+				if (!raw.includes("@")) continue;
+				const parsed = JSON.parse(raw);
+				if (typeof parsed === "string" && parsed.includes("@")) {
+					const clean = parsed.split("@")[0].replace(/[^0-9]/g, "");
+					if (clean) await fs.promises.writeFile(fullPath, JSON.stringify(clean), "utf-8");
+				}
+			} catch {}
+		}
+	} catch {}
+};
+
 export const useCustomAuthState = async (sessionPath) => {
 	const dialect = detectDialect(sessionPath);
 	if (dialect === "local") {
 		const folder = sessionPath === "database.json" || !sessionPath ? "nazedev" : sessionPath;
+		await sanitizeLocalLidMappings(folder);
 		const { useMultiFileAuthState } = await import("baileys");
 		return await useMultiFileAuthState(folder);
 	}
@@ -242,6 +291,13 @@ export const useCustomAuthState = async (sessionPath) => {
 							let value = cacheGet(key);
 							if (value === undefined) {
 								value = await backend.readData(sessionName, key);
+								if (type === "lid-mapping" && typeof value === "string" && value.includes("@")) {
+									const clean = value.split("@")[0].replace(/[^0-9]/g, "");
+									if (clean) {
+										value = clean;
+										writeQueue = writeQueue.then(() => backend.storeData(sessionName, clean, key)).catch(() => {});
+									}
+								}
 								if (value) cacheSet(key, value);
 							}
 							if (type === "app-state-sync-key" && value) {
@@ -288,9 +344,17 @@ export const fetchSessionLidMappings = async (sessionPath) => {
 		const sessionName = getSessionName(sessionPath);
 		const backend = await getAuthBackend(sessionPath);
 		const rows = await backend.fetchLidDocs(sessionName);
+		const dirtyEntries = [];
 		for (const row of rows) {
 			try {
-				const val = JSON.parse(row.value, BufferJSON.reviver);
+				let val = JSON.parse(row.value, BufferJSON.reviver);
+				if (typeof val === "string" && val.includes("@")) {
+					const clean = val.split("@")[0].replace(/[^0-9]/g, "");
+					if (clean) {
+						val = clean;
+						dirtyEntries.push([row.identifier, clean]);
+					}
+				}
 				if (row.identifier.endsWith("_reverse")) {
 					const lid = row.identifier.slice("lid-mapping-".length, -"_reverse".length);
 					if (lid && val) pairs.push({ lid, pn: val });
@@ -299,6 +363,9 @@ export const fetchSessionLidMappings = async (sessionPath) => {
 					if (pn && val) pairs.push({ lid: val, pn });
 				}
 			} catch {}
+		}
+		if (dirtyEntries.length) {
+			await backend.storeBatch(sessionName, dirtyEntries).catch(() => {});
 		}
 	} catch {}
 	return pairs;
@@ -315,8 +382,8 @@ const normalizeLidPairEntries = (items) => {
 			.split("@")[0]
 			.replace(/[^0-9]/g, "");
 		if (!lidUser || !pnUser || lidUser === pnUser) continue;
-		entries.push([`lid-mapping-${pnUser}`, `${lidUser}@lid`]);
-		entries.push([`lid-mapping-${lidUser}_reverse`, `${pnUser}@s.whatsapp.net`]);
+		entries.push([`lid-mapping-${pnUser}`, lidUser]);
+		entries.push([`lid-mapping-${lidUser}_reverse`, pnUser]);
 	}
 	return entries;
 };
@@ -367,9 +434,11 @@ export function createSocketConfig({ version, logger, state, msgRetryCounterCach
 			return undefined;
 		},
 		syncFullHistory: false,
-		maxMsgRetryCount: 15,
+		maxMsgRetryCount: 5,
 		msgRetryCounterCache,
-		retryRequestDelayMs: 10,
+		retryRequestDelayMs: 250,
+		enableAutoSessionRecreation: true,
+		enableRecentMessageCache: true,
 		defaultQueryTimeoutMs: 60000,
 		connectTimeoutMs: 60000,
 		keepAliveIntervalMs: 30000,
@@ -377,7 +446,7 @@ export function createSocketConfig({ version, logger, state, msgRetryCounterCach
 		generateHighQualityLinkPreview: false,
 		transactionOpts: {
 			maxCommitRetries: 10,
-			delayBetweenTriesMs: 10,
+			delayBetweenTriesMs: 3000,
 		},
 		appStateMacVerification: {
 			patch: true,
