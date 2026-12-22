@@ -1518,7 +1518,7 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 						}
 					} catch {}
 				}
-				const linkUrl = sourceUrl || thumbnailUrl;
+				const linkUrl = typeof sourceUrl === "string" && sourceUrl.trim() ? sourceUrl.trim() : typeof thumbnailUrl === "string" && thumbnailUrl.trim() ? thumbnailUrl.trim() : "";
 				const customContextInfo = {
 					...contextInfo,
 					...options.contextInfo,
@@ -1535,8 +1535,8 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 				};
 				const payloadMessage = {
 					extendedTextMessage: {
-						text: `${linkUrl}\n\n${text}`.trim(),
-						matchedText: linkUrl,
+						text: linkUrl ? `${linkUrl}\n\n${text}`.trim() : String(text).trim(),
+						...(linkUrl ? { matchedText: linkUrl } : {}),
 						title,
 						description,
 						previewType: 0,
