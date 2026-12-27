@@ -5386,29 +5386,16 @@ const sock = async (sock, m, store) => {
 			// Fun Menu
 			case "dadu":
 				{
-					let ddsa = [
-						{ url: "https://telegra.ph/file/9f60e4cdbeb79fc6aff7a.png", no: 1 },
-						{ url: "https://telegra.ph/file/797f86e444755282374ef.png", no: 2 },
-						{ url: "https://telegra.ph/file/970d2a7656ada7c579b69.png", no: 3 },
-						{ url: "https://telegra.ph/file/0470d295e00ebe789fb4d.png", no: 4 },
-						{ url: "https://telegra.ph/file/a9d7332e7ba1d1d26a2be.png", no: 5 },
-						{ url: "https://telegra.ph/file/99dcd999991a79f9ba0c0.png", no: 6 },
-					];
-					let media = pickRandom(ddsa);
+					const diceNo = Math.floor(Math.random() * 6) + 1;
+					const dicePath = path.join(__dirname, "src", "media", "dadu", `${diceNo}.png`);
 					try {
-						await sock.sendAsSticker(m.chat, media.url, m, {
+						await sock.sendAsSticker(m.chat, dicePath, m, {
 							packname,
 							author,
 							isAvatar: 1,
 						});
-					} catch (e) {
-						let anu = await fetch(media.url);
-						let una = Buffer.from(await anu.arrayBuffer());
-						await sock.sendAsSticker(m.chat, una, m, {
-							packname,
-							author,
-							isAvatar: 1,
-						});
+					} catch {
+						await m.reply(`🎲 *Dadu:* ${diceNo}`);
 					}
 				}
 				break;
