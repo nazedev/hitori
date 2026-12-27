@@ -528,12 +528,10 @@ async function GroupParticipantsUpdate(sock, update, store) {
 			return raw;
 		});
 		const mentionsString = displayJids.map((jid) => `@${jid.split("@")[0]}`).join(", ");
-		let profile;
+		let profile = null;
 		try {
 			profile = await sock.profilePictureUrl(participants.length > 1 ? id : displayJids[0] || jids[0], "image");
-		} catch {
-			profile = "https://telegra.ph/file/95670d63378f7f4210f03.png";
-		}
+		} catch {}
 
 		const authorResolved = author ? sock.findJidByLid?.(author) : null;
 		const authorDisplay = author ? (authorResolved && authorResolved.endsWith("@s.whatsapp.net") ? authorResolved : author) : null;
@@ -575,7 +573,7 @@ async function GroupParticipantsUpdate(sock, update, store) {
 						.replace(/(?<=\s|^)@(?!\w)/g, mentionsString),
 					title: action == "add" ? "Welcome" : action == "remove" ? "Leaving" : action.charAt(0).toUpperCase() + action.slice(1),
 					description: metadata.subject,
-					thumbnailUrl: profile,
+					...(profile ? { thumbnailUrl: profile } : { thumbnail: path.join(__dirname, "media", "anonim.png") }),
 					sourceUrl: global.my.gh,
 					mentions: [...new Set([...jids, ...displayJids, author, authorDisplay].filter(Boolean))],
 					contextInfo: {
