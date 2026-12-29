@@ -13,6 +13,7 @@ import { createRequire } from "module";
 import { performance } from "perf_hooks";
 import { exec, execFile, execFileSync } from "child_process";
 import { parsePhoneNumber } from "awesome-phonenumber";
+import { Naze, NazeError, isNazeMedia } from "naze-api";
 import baileys, { generateWAMessageContent, jidNormalizedUser, getContentType, areJidsSameUser } from "baileys";
 
 import { werewolf } from "./lib/werewolf.js";
@@ -52,6 +53,7 @@ import {
 	tarBackup,
 	rotateBackups,
 	isValidNazeKey,
+	getNazeClient,
 	verifyNazeApiKey,
 	saveMenuThumbnail,
 	UguuSe,
@@ -113,6 +115,20 @@ function getPython3Command() {
 	return null;
 }
 const unlinkSafe = (filePath) => (filePath ? fs.promises.unlink(filePath).catch(() => {}) : Promise.resolve());
+const getApiErrStatus = (err) => err?.status || err?.statusCode || err?.response?.status;
+const toNazeMediaPayload = (res) => {
+	if (isNazeMedia(res) || Buffer.isBuffer(res) || res instanceof Uint8Array) {
+		if (res.length === 0) throw new Error("Empty media response");
+		return Buffer.from(res);
+	}
+	const url = typeof res === "string" ? res : res?.result?.url || res?.data?.url || (typeof res?.result === "string" ? res.result : "");
+	if (url && /^https?:\/\//i.test(url)) return { url };
+	throw new Error("Invalid or empty media response");
+};
+const toNazeMediaInput = (res) => {
+	const payload = toNazeMediaPayload(res);
+	return payload?.url || payload;
+};
 function getSessionDir() {
 	const p = global.database?.path || global.database?.url || "nazedev";
 	if (/^(mongodb|mysql|postgres|postgresql)(\+srv)?:\/\//i.test(p)) return null;
@@ -309,6 +325,7 @@ const sock = async (sock, m, store) => {
 		const time = Date.now();
 		const time_now = new Date(time);
 		const setv = pickRandom(global.listv);
+		const naze = getNazeClient();
 
 		const isVip = isCreator || (db.users[m.sender] ? db.users[m.sender].vip : false);
 		const isBan = isCreator || (db.users[m.sender] ? db.users[m.sender].ban : false);
@@ -1051,7 +1068,8 @@ const sock = async (sock, m, store) => {
 				];
 				for (let url of boardUrls) {
 					try {
-						const { data } = { data: await global.fetchApi(url, {}, { buffer: true }) };
+						const data = await getBuffer(url);
+						if (!Buffer.isBuffer(data)) throw new Error("Invalid chess board response");
 						let { key } = await m.reply({
 							image: data,
 							caption: `♟️CHESS GAME (vs BOT)\n\nLangkahmu: ${from} → ${to}\nLangkah bot: ${botMove.from} → ${botMove.to}\n${evalCaption}\nGiliranmu berikutnya!\nExample: e2 e4\nKetik .chess hint untuk saran langkah!`,
@@ -1113,7 +1131,8 @@ const sock = async (sock, m, store) => {
 					];
 					for (let url of boardUrls) {
 						try {
-							const { data } = { data: await global.fetchApi(url, {}, { buffer: true }) };
+							const data = await getBuffer(url);
+							if (!Buffer.isBuffer(data)) throw new Error("Invalid chess board response");
 							let { key } = await m.reply({
 								image: data,
 								caption: `♟️CHESS GAME\n\nGiliran: @${nextPlayer.split("@")[0]}\n\nReply Pesan Ini untuk lanjut bermain!\nExample: from to -> b1 c3`,
@@ -1236,14 +1255,12 @@ const sock = async (sock, m, store) => {
 					if (chat_ai[m.sender].length > 20) chat_ai[m.sender].shift();
 					let hasil;
 					try {
-						hasil = await fetchApi(
-							"/ai/chat4",
-							{
+						hasil = await naze.ai.postChat4({
+							requestBody: {
 								messages: chat_ai[m.sender],
 								prompt: cleanBudy,
 							},
-							{ method: "POST" },
-						);
+						});
 					} catch (e) {
 						chat_ai[m.sender].pop();
 						await m.reply("Gagal Mengambil Respon, Website sedang gangguan");
@@ -3417,14 +3434,12 @@ const sock = async (sock, m, store) => {
 					if (!userPrompt) return m.reply(`Example: ${prefix + command} halo ngab\nWith Prompt: ${prefix + command} halo ngab|Kamu adalah assisten yang siap membantu dalam hal apapun yang ku minta.\n\nUntuk Menghapus room: ${prefix + "del" + command}`);
 					const initialMessages = [...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []), { role: "user", content: userPrompt }];
 					try {
-						let hasil = await fetchApi(
-							"/ai/chat4",
-							{
+						let hasil = await naze.ai.postChat4({
+							requestBody: {
 								messages: initialMessages,
 								prompt: userPrompt,
 							},
-							{ method: "POST" },
-						);
+						});
 						const response = hasil?.result?.message || "Maaf, saya tidak mengerti.";
 						chat_ai[m.sender] = [...initialMessages, { role: "assistant", content: response }];
 						await m.reply(response);
@@ -3624,14 +3639,9 @@ const sock = async (sock, m, store) => {
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (!text) return m.reply("Mana text yg mau diubah menjadi audio?");
-					let anu;
-					try {
-						anu = await fetchApi("/tools/tts", { text }, { stream: true });
-						await m.reply({ audio: { url: anu }, ptt: true, mimetype: "audio/mpeg" });
-						setLimit(m, db);
-					} finally {
-						await unlinkSafe(anu);
-					}
+					const anu = await naze.tools.tts({ text });
+					await m.reply({ audio: toNazeMediaPayload(anu), ptt: true, mimetype: anu?.mimeType || "audio/mpeg" });
+					setLimit(m, db);
 				}
 				break;
 			case "translate":
@@ -3645,7 +3655,7 @@ const sock = async (sock, m, store) => {
 						let lang = args[0] ? args[0] : global.locale;
 						let teks = args[1] ? args.slice(1).join(" ") : m.quoted.text;
 						try {
-							let hasil = await fetchApi("/tools/translate", {
+							let hasil = await naze.tools.translate({
 								text: teks,
 								lang,
 							});
@@ -3662,14 +3672,9 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (!text) return m.reply(`Ubah Text ke Qr dengan *${prefix + command}* textnya`);
 					m.react("⏳");
-					let anu;
-					try {
-						anu = await fetchApi("/tools/to-qr", { data: text }, { stream: true });
-						await m.reply({ image: { url: anu }, caption: "Nih Bro" });
-						setLimit(m, db);
-					} finally {
-						await unlinkSafe(anu);
-					}
+					const anu = await naze.tools.toQr({ data: text });
+					await m.reply({ image: toNazeMediaPayload(anu), caption: "Nih Bro" });
+					setLimit(m, db);
 				}
 				break;
 			case "tohd":
@@ -3679,24 +3684,23 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (/image/.test(mime)) {
 						m.react("⏳");
-						let hasil;
 						let media = await sock.downloadAndSaveMediaMessage(qmsg);
 						try {
-							const form = new FormData();
-							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
-							hasil = await fetchApi("/tools/remini", form, { stream: true });
+							const mediaBuf = await fs.promises.readFile(media);
+							const hasil = await naze.post("/tools/remini", {
+								formData: { buffer: Naze.file(mediaBuf, "image.jpg", "image/jpeg") },
+							});
 							await m.reply({
-								image: { url: hasil },
+								image: toNazeMediaPayload(hasil),
 								caption: global.mess.done,
 							});
 							setLimit(m, db);
 							await unlinkSafe(media);
-							await unlinkSafe(hasil);
 						} catch (e) {
-							await unlinkSafe(hasil);
 							let ran = `./database/temp/${getRandom(".jpg")}`;
-							const scaleFactor = isNaN(parseInt(text)) ? 4 : parseInt(text) < 10 ? parseInt(text) : 4;
-							exec(`ffmpeg -i "${media}" -vf "scale=iw*${scaleFactor}:ih*${scaleFactor}:flags=lanczos" -q:v 1 "${ran}"`, async (err, stderr, stdout) => {
+							const parsedScale = parseInt(text);
+							const scaleFactor = parsedScale >= 1 && parsedScale < 10 ? parsedScale : 4;
+							exec(`ffmpeg -i "${media}" -vf "scale=iw*${scaleFactor}:ih*${scaleFactor}:flags=lanczos" -q:v 1 "${ran}"`, { timeout: 60000 }, async (err, stderr, stdout) => {
 								try {
 									if (err) return m.reply(global.mess.fail);
 									await sock.sendMessage(m.chat, { image: { url: ran }, caption: global.mess.done }, { quoted: m });
@@ -3718,21 +3722,15 @@ const sock = async (sock, m, store) => {
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (/image/.test(mime)) {
-						let hasil;
-						let media = await sock.downloadAndSaveMediaMessage(qmsg);
-						try {
-							const form = new FormData();
-							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
-							hasil = await fetchApi("/tools/recolor", form, { stream: true });
-							await m.reply({
-								image: { url: hasil },
-								caption: global.mess.done,
-							});
-							setLimit(m, db);
-						} finally {
-							await unlinkSafe(hasil);
-							await unlinkSafe(media);
-						}
+						const mediaBuf = await sock.downloadMediaMessage(qmsg);
+						const hasil = await naze.post("/tools/recolor", {
+							formData: { buffer: Naze.file(mediaBuf, "image.jpg", "image/jpeg") },
+						});
+						await m.reply({
+							image: toNazeMediaPayload(hasil),
+							caption: global.mess.done,
+						});
+						setLimit(m, db);
 					} else m.reply(`Kirim/Reply Gambar dengan format\nExample: ${prefix + command}`);
 				}
 				break;
@@ -3741,24 +3739,18 @@ const sock = async (sock, m, store) => {
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (/image/.test(mime)) {
-						let hasil;
-						let media = await sock.downloadAndSaveMediaMessage(qmsg);
-						try {
-							const form = new FormData();
-							form.append("style", "superblack");
-							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
-							hasil = await fetchApi("/create/skin-tone", form, {
-								stream: true,
-							});
-							await m.reply({
-								image: { url: hasil },
-								caption: global.mess.done,
-							});
-							setLimit(m, db);
-						} finally {
-							await unlinkSafe(hasil);
-							await unlinkSafe(media);
-						}
+						const mediaBuf = await sock.downloadMediaMessage(qmsg);
+						const hasil = await naze.post("/create/skin-tone", {
+							formData: {
+								style: "superblack",
+								buffer: Naze.file(mediaBuf, "image.jpg", "image/jpeg"),
+							},
+						});
+						await m.reply({
+							image: toNazeMediaPayload(hasil),
+							caption: global.mess.done,
+						});
+						setLimit(m, db);
 					} else m.reply(`Kirim/Reply Gambar dengan format\nExample: ${prefix + command}`);
 				}
 				break;
@@ -3767,14 +3759,9 @@ const sock = async (sock, m, store) => {
 					if (!isPremium) return m.reply(global.mess.prem);
 					if (!text) return m.reply(`Example: ${prefix + command} https://github.com/nazedev/sock-md`);
 					let anu = "https://" + text.replace(/^https?:\/\//, "");
-					let hasil;
-					try {
-						hasil = await fetchApi("/tools/ss", { url: anu }, { stream: true });
-						await m.reply({ image: { url: hasil }, caption: global.mess.done });
-						setLimit(m, db);
-					} finally {
-						await unlinkSafe(hasil);
-					}
+					const hasil = await naze.tools.ss({ url: anu });
+					await m.reply({ image: toNazeMediaPayload(hasil), caption: global.mess.done });
+					setLimit(m, db);
 				}
 				break;
 			case "readmore":
@@ -3804,7 +3791,7 @@ const sock = async (sock, m, store) => {
 				{
 					if (!text) return m.reply(`Example: ${prefix + command} jakarta`);
 					try {
-						let { result: data } = await fetchApi("/tools/cuaca", {
+						let { result: data } = await naze.tools.cuaca({
 							city: text,
 						});
 						m.reply(
@@ -3881,8 +3868,8 @@ const sock = async (sock, m, store) => {
 					}
 					try {
 						let mem = await UguuSe(mediaBuffer, mime.split("/")[1] || "bin");
-						let smeme = await fetchApi("/create/meme2", { url: mem.url, text: atas, text2: bawah }, { stream: true });
-						await sock.sendAsSticker(m.chat, smeme, m, { mime, packname, author });
+						let smeme = await naze.create.meme2({ url: mem.url, text: atas, text2: bawah });
+						await sock.sendAsSticker(m.chat, toNazeMediaInput(smeme), m, { mime, packname, author });
 						setLimit(m, db);
 					} catch (e) {
 						console.log(e);
@@ -3896,7 +3883,7 @@ const sock = async (sock, m, store) => {
 					if (!text) return m.reply(`Example: ${prefix + command} 😅+🤔`);
 					let [emoji1, emoji2] = text.split`+`;
 					if (!emoji1 && !emoji2) return m.reply(`Example: ${prefix + command} 😅+🤔`);
-					let { result } = await fetchApi("/tools/emojimix", {
+					let { result } = await naze.tools.emojimix({
 						emoji1,
 						emoji2,
 					});
@@ -3914,14 +3901,9 @@ const sock = async (sock, m, store) => {
 					m.react("⏳");
 					let queryText = text ? text : m.quoted.text;
 					if (queryText.length >= 200) return m.reply("Max 200 Length!");
-					let res;
-					try {
-						res = await fetchApi("/create/iqc", { text: queryText }, { stream: true });
-						await m.reply({ image: { url: res }, caption: global.mess.done });
-						setLimit(m, db);
-					} finally {
-						await unlinkSafe(res);
-					}
+					const res = await naze.create.iqc({ text: queryText });
+					await m.reply({ image: toNazeMediaPayload(res), caption: global.mess.done });
+					setLimit(m, db);
 				}
 				break;
 			case "qc":
@@ -3933,64 +3915,63 @@ const sock = async (sock, m, store) => {
 					try {
 						let medianya;
 						let quotedMedianya;
-						let mediaPath;
-						let quotedMediaPath;
 						let ppUrl = await sock.profilePictureUrl(m.sender, "image").catch(() => "https://i.pinimg.com/564x/8a/e9/e9/8ae9e92fa4e69967aa61bf2bda967b7b.jpg");
 						const senderName = m.pushName || store.contacts?.[m.sender]?.name || "+" + m.sender.split("@")[0];
 						const quotedName = store.contacts?.[m.quoted?.sender]?.name || "+" + (m.quoted?.sender || "").split("@")[0];
-						try {
-							if (m.isMedia) {
-								mediaPath = await sock.downloadAndSaveMediaMessage(m);
-								medianya = await UguuSe(mediaPath);
-							}
-							if (m.quoted?.isMedia) {
-								quotedMediaPath = await sock.downloadAndSaveMediaMessage(m.quoted);
-								quotedMedianya = await UguuSe(quotedMediaPath);
-							}
-							const payload = {
-								type: "quote",
-								format: "png",
-								backgroundColor: "#FFFFFF",
-								width: 512,
-								height: 768,
-								scale: 2,
-								messages: [
-									{
-										entities: [],
-										...(medianya?.url ? { media: { url: medianya.url } } : {}),
-										avatar: true,
-										from: {
-											id: 1,
-											name: senderName,
-											photo: {
-												url: ppUrl,
-											},
-										},
-										text,
-										replyMessage: m.quoted
-											? {
-													name: quotedName || "",
-													text: m.quoted.text || "",
-													...(quotedMedianya?.url ? { media: { url: quotedMedianya.url } } : {}),
-													chatId: Math.floor(Math.random() * 9999999),
-												}
-											: {},
-									},
-								],
-							};
-							let res = await fetchApi("/create/qc", payload, {
-								method: "POST",
-								buffer: true,
-							});
-							await sock.sendAsSticker(m.chat, Buffer.from(res, "base64"), m, {
-								packname,
-								author,
-							});
-							setLimit(m, db);
-						} finally {
-							await unlinkSafe(mediaPath);
-							await unlinkSafe(quotedMediaPath);
+						if (m.isMedia) {
+							const mediaBuf = await sock.downloadMediaMessage(m);
+							medianya = await UguuSe(mediaBuf, (m.msg?.mimetype || "").split("/")[1] || "bin");
 						}
+						if (m.quoted?.isMedia) {
+							const quotedBuf = await sock.downloadMediaMessage(m.quoted);
+							quotedMedianya = await UguuSe(quotedBuf, (m.quoted.msg?.mimetype || "").split("/")[1] || "bin");
+						}
+						const payload = {
+							type: "quote",
+							format: "png",
+							backgroundColor: "#FFFFFF",
+							width: 512,
+							height: 768,
+							scale: 2,
+							messages: [
+								{
+									entities: [],
+									...(medianya?.url ? { media: { url: medianya.url } } : {}),
+									avatar: true,
+									from: {
+										id: 1,
+										name: senderName,
+										photo: {
+											url: ppUrl,
+										},
+									},
+									text,
+									replyMessage: m.quoted
+										? {
+												name: quotedName || "",
+												text: m.quoted.text || "",
+												...(quotedMedianya?.url ? { media: { url: quotedMedianya.url } } : {}),
+												chatId: Math.floor(Math.random() * 9999999),
+											}
+										: {},
+								},
+							],
+						};
+						const res = await naze.post("/create/qc", { body: payload });
+						let stickerInput;
+						if (isNazeMedia(res) || Buffer.isBuffer(res) || res instanceof Uint8Array) {
+							if (res.length === 0) throw new Error("Empty QC response");
+							stickerInput = Buffer.from(res);
+						} else {
+							const rawImg = res?.result?.image || (typeof res?.result === "string" ? res.result : typeof res === "string" ? res : "");
+							if (!rawImg) throw new Error("Empty QC response");
+							stickerInput = /^https?:\/\//i.test(rawImg) ? rawImg : Buffer.from(rawImg, "base64");
+						}
+						await sock.sendAsSticker(m.chat, stickerInput, m, {
+							packname,
+							author,
+						});
+						setLimit(m, db);
 					} catch (e) {
 						console.log(e);
 						m.reply(global.mess.fail);
@@ -4004,13 +3985,13 @@ const sock = async (sock, m, store) => {
 					let queryText = text ? text : m.quoted.text;
 					if (queryText.length >= 200) return m.reply("Max 200 Length!");
 					try {
-						let res = await fetchApi("/create/brat", { text: queryText }, { stream: true });
-						await sock.sendAsSticker(m.chat, res, m);
+						let res = await naze.create.brat({ text: queryText });
+						await sock.sendAsSticker(m.chat, toNazeMediaInput(res), m);
 						setLimit(m, db);
 					} catch (e) {
 						try {
-							let res = await fetchApi("/create/brat3", { text: queryText }, { stream: true });
-							await sock.sendAsSticker(m.chat, res, m);
+							let res = await naze.create.brat3({ text: queryText });
+							await sock.sendAsSticker(m.chat, toNazeMediaInput(res), m);
 							setLimit(m, db);
 						} catch (e) {
 							console.log(e);
@@ -4025,7 +4006,8 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (!text && (!m.quoted || !m.quoted.text)) return m.reply(`Kirim/reply pesan *${prefix + command}* Teksnya`);
 					m.react("⏳");
-					const teks = (m.quoted ? m.quoted.text : text).split(" ");
+					const teks = (m.quoted ? m.quoted.text : text).trim().split(/\s+/).filter(Boolean);
+					if (teks.length === 0) return m.reply(`Kirim/reply pesan *${prefix + command}* Teksnya`);
 					if (teks.length >= 200) return m.reply("Max 200 Length!");
 					const safeSender = m.sender.split("@")[0].replace(/[^a-zA-Z0-9_-]/g, "") || "user";
 					const baseName = `${Date.now()}-${safeSender}`;
@@ -4038,13 +4020,26 @@ const sock = async (sock, m, store) => {
 						for (let i = 0; i < teks.length; i++) {
 							const currentText = teks.slice(0, i + 1).join(" ");
 							const framePath = path.join(tempDir, `${baseName}-${i}.mp4`);
+							let res;
 							try {
-								let res = await fetchApi("/create/brat2", { text: currentText }, { stream: framePath });
-								framePaths.push(res);
+								res = await naze.create.brat2({ text: currentText });
 							} catch (e) {
-								let res = await fetchApi("/create/brat4", { text: currentText }, { stream: framePath });
-								framePaths.push(res);
+								res = await naze.create.brat4({ text: currentText });
 							}
+							if (isNazeMedia(res)) {
+								if (res.length === 0) throw new Error("Empty bratvid frame");
+								await res.save(framePath);
+							} else if (Buffer.isBuffer(res) || res instanceof Uint8Array) {
+								if (res.length === 0) throw new Error("Empty bratvid frame");
+								await fs.promises.writeFile(framePath, res);
+							} else {
+								const mediaUrl = typeof res === "string" ? res : res?.result?.url || res?.data?.url || (typeof res?.result === "string" ? res.result : "");
+								if (!mediaUrl || !/^https?:\/\//i.test(mediaUrl)) throw new Error("Invalid bratvid frame");
+								const frameBuf = await getBuffer(mediaUrl);
+								if (!Buffer.isBuffer(frameBuf) || frameBuf.length === 0) throw new Error("Empty bratvid frame");
+								await fs.promises.writeFile(framePath, frameBuf);
+							}
+							framePaths.push(framePath);
 						}
 						if (framePaths.length === 0) return m.reply(global.mess.fail);
 						const escapeConcatPath = (p) => p.replace(/\\/g, "/").replace(/'/g, "'\\''");
@@ -4075,18 +4070,12 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (/jpg|jpeg|png/.test(mime)) {
 						m.react("⏳");
-						let hasil;
-						let media = await sock.downloadAndSaveMediaMessage(qmsg);
-						try {
-							const form = new FormData();
-							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
-							hasil = await fetchApi("/create/wasted", form, { stream: true });
-							await sock.sendMedia(m.chat, hasil, "", "Nih Bro", m);
-							setLimit(m, db);
-						} finally {
-							await unlinkSafe(hasil);
-							await unlinkSafe(media);
-						}
+						const mediaBuf = await sock.downloadMediaMessage(qmsg);
+						const hasil = await naze.post("/create/wasted", {
+							formData: { buffer: Naze.file(mediaBuf, "image.jpg", "image/jpeg") },
+						});
+						await sock.sendMedia(m.chat, toNazeMediaInput(hasil), "", "Nih Bro", m);
+						setLimit(m, db);
 					} else m.reply(global.mess.media);
 				}
 				break;
@@ -4096,20 +4085,12 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (/jpg|jpeg|png/.test(mime)) {
 						m.react("⏳");
-						let hasil;
-						let media = await sock.downloadAndSaveMediaMessage(qmsg);
-						try {
-							const form = new FormData();
-							form.append("buffer", new Blob([await fs.promises.readFile(media)], { type: "image/jpeg" }), "image.jpg");
-							hasil = await fetchApi("/create/triggered", form, {
-								stream: true,
-							});
-							await sock.sendMedia(m.chat, hasil, "", global.mess.done, m);
-							setLimit(m, db);
-						} finally {
-							await unlinkSafe(hasil);
-							await unlinkSafe(media);
-						}
+						const mediaBuf = await sock.downloadMediaMessage(qmsg);
+						const hasil = await naze.post("/create/triggered", {
+							formData: { buffer: Naze.file(mediaBuf, "image.jpg", "image/jpeg") },
+						});
+						await sock.sendMedia(m.chat, toNazeMediaInput(hasil), "", global.mess.done, m);
+						setLimit(m, db);
 					} else m.reply(global.mess.media);
 				}
 				break;
@@ -4331,7 +4312,7 @@ const sock = async (sock, m, store) => {
 				{
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (!text || !isUrl(text)) return m.reply(`Example: ${prefix + command} https://github.com/nazedev/hitori`);
-					let hasil = await fetchApi("/other/tinyurl", { url: text });
+					let hasil = await naze.other.tinyurl({ url: text });
 					m.reply("Url : " + hasil.result);
 					setLimit(m, db);
 				}
@@ -4367,7 +4348,7 @@ const sock = async (sock, m, store) => {
 				{
 					if (!text) return m.reply(`Example: ${prefix + command} query`);
 					try {
-						let hasil = await fetchApi("/ai/chat2", {
+						let hasil = await naze.ai.chat2({
 							query: text,
 						});
 						m.reply(hasil.result.message);
@@ -4448,7 +4429,7 @@ const sock = async (sock, m, store) => {
 				{
 					if (!text) return m.reply(`Example: ${prefix + command} query`);
 					try {
-						let anu = await fetchApi("/search/google", { query: text });
+						let anu = await naze.search.google({ query: text });
 						let una = pickRandom(anu.result);
 						await m.reply({
 							image: {
@@ -4481,7 +4462,7 @@ const sock = async (sock, m, store) => {
 						});
 					} catch (e) {
 						try {
-							const res = await fetchApi("/search/youtube", { query: queryYts });
+							const res = await naze.search.youtube({ query: queryYts });
 							const hasil = pickRandom(res.result.items);
 							const teksnya = `*📍Title:* ${hasil.snippet.title || "Tidak tersedia"}\n*✏Description:* ${hasil.snippet.description || "Tidak tersedia"}\n*🌟Channel:* ${hasil.snippet.channelTitle || "Tidak tersedia"}\n*⏳Duration:* ${hasil.duration || "Tidak tersedia"}\n*🔎Source:* https://youtu.be/${hasil.id.videoId || "Tidak tersedia"}\n\n_note : jika ingin mendownload silahkan_\n_pilih ${prefix}ytmp3 url_video atau ${prefix}ytmp4 url_video_`;
 							await m.reply({
@@ -4500,7 +4481,7 @@ const sock = async (sock, m, store) => {
 					if (!text) return m.reply(`Example: ${prefix + command} hu tao`);
 					try {
 						m.react("⏳");
-						const res = await fetchApi("/search/pixiv", { query: text });
+						const res = await naze.search.pixiv({ query: text });
 						let hasil = pickRandom(res.result.body.illusts);
 						const response = await fetch(hasil.url_big || hasil.url, {
 							headers: { referer: "https://www.pixiv.net" },
@@ -4523,7 +4504,7 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (!text) return m.reply(`Example: ${prefix + command} hu tao`);
 					try {
-						const res = await fetchApi("/search/pinterest", { query: text });
+						const res = await naze.search.pinterest({ query: text });
 						const hasil = pickRandom(res.result);
 						const image = await getBuffer(hasil);
 						await m.reply({ image, caption: "Hasil dari: " + text });
@@ -4538,14 +4519,14 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (!text) return m.reply(`Example: ${prefix + command} hu tao`);
 					try {
-						let anu = await fetchApi("/search/pinterest", { query: text });
-						if (anu.length < 1) {
+						let anu = await naze.search.pinterest({ query: text });
+						if (!anu?.result?.length) {
 							m.reply("Post not available!");
 						} else {
 							let result = pickRandom(anu.result);
 							await m.reply({
-								image: { url: result.urls.original },
-								caption: `*Media Url :* ${result.pin}${result.description ? "\n*Description :* " + result.description : ""}`,
+								image: { url: result.urls?.original || result },
+								caption: `*Media Url :* ${result.pin || result}${result.description ? "\n*Description :* " + result.description : ""}`,
 							});
 							setLimit(m, db);
 						}
@@ -4559,7 +4540,7 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (!text) return m.reply(`Example: ${prefix + command} black rover`);
 					try {
-						let anu = await fetchApi("/search/meloboom", { query: text });
+						let anu = await naze.search.meloboom({ query: text });
 						let result = pickRandom(anu.result.data);
 						await m.reply({
 							audio: {
@@ -4579,8 +4560,8 @@ const sock = async (sock, m, store) => {
 				{
 					if (!text) return m.reply(`Example: ${prefix + command} api`);
 					try {
-						let anu = await fetchApi("/search/npm", { query: text });
-						if (anu.result.objects.length > 1) return m.reply("Pencarian Tidak di temukan");
+						let anu = await naze.search.npm({ query: text });
+						if (!anu?.result?.objects?.length) return m.reply("Pencarian Tidak di temukan");
 						let txt = anu.result.objects.map(({ package: pkg }) => {
 							return `*${pkg.name}* (v${pkg.version})\n_${pkg.links.npm}_\n_${pkg.description}_`;
 						}).join`\n\n`;
@@ -4593,7 +4574,7 @@ const sock = async (sock, m, store) => {
 			case "style":
 				{
 					if (!text) return m.reply(`Example: ${prefix + command} Naze`);
-					let anu = await fetchApi("/tools/styletext", { text });
+					let anu = await naze.tools.styletext({ text });
 					let txt = anu.result.map((a) => `*${a.name}*\n${a.result}`).join`\n\n`;
 					m.reply(txt);
 				}
@@ -4604,7 +4585,7 @@ const sock = async (sock, m, store) => {
 					if (!text) return m.reply(`Example: ${prefix + command} alan walker alone`);
 					const querySp = extractUrl(text, "spotify.com") || text;
 					try {
-						let hasil = await fetchApi("/search/spotify", { query: querySp });
+						let hasil = await naze.search.spotify({ query: querySp });
 						let txt = hasil.result.tracks.map((a) => {
 							return `*Title : ${a.name}*\n- Artist : ${a.artists.map((art) => art.name).join(", ")}\n- Url : ${a.url}`;
 						}).join`\n\n`;
@@ -4618,7 +4599,7 @@ const sock = async (sock, m, store) => {
 				{
 					if (!text) return m.reply(`Example: ${prefix + command} alone`);
 					try {
-						const anu = await fetchApi("/search/tenor", { query: text });
+						const anu = await naze.search.tenor({ query: text });
 						const hasil = pickRandom(anu.result);
 						await m.reply({
 							video: { url: hasil.media[0].mp4.url },
@@ -4677,11 +4658,14 @@ const sock = async (sock, m, store) => {
 					if (!isLimit) return m.reply(global.mess.limit);
 					if (!text) return m.reply(`Example: ${prefix + command} usernamenya`);
 					try {
-						const res = await fetchJson("https://api.github.com/users/" + text);
+						const apiRes = await naze.developer.githubUser({ username: text.trim() });
+						const res = apiRes?.result || apiRes?.data || apiRes;
+						if (!res?.login) throw new Error("User not found");
 						m.reply({
 							image: { url: res.avatar_url },
-							caption: `*Username :* ${res.login}\n*Nickname :* ${res.name || "Tidak ada"}\n*Bio :* ${res.bio || "Tidak ada"}\n*ID :* ${res.id}\n*Node ID :* ${res.node_id}\n*Type :* ${res.type}\n*Admin :* ${res.admin ? "Ya" : "Tidak"}\n*Company :* ${res.company || "Tidak ada"}\n*Blog :* ${res.blog || "Tidak ada"}\n*Location :* ${res.location || "Tidak ada"}\n*Email :* ${res.email || "Tidak ada"}\n*Public Repo :* ${res.public_repos}\n*Public Gists :* ${res.public_gists}\n*Followers :* ${res.followers}\n*Following :* ${res.following}\n*Created At :* ${res.created_at} *Updated At :* ${res.updated_at}`,
+							caption: `*Username :* ${res.login}\n*Nickname :* ${res.name || "Tidak ada"}\n*Bio :* ${res.bio || "Tidak ada"}\n*ID :* ${res.id}\n*Node ID :* ${res.node_id || "-"}\n*Type :* ${res.type || "-"}\n*Admin :* ${res.site_admin || res.admin ? "Ya" : "Tidak"}\n*Company :* ${res.company || "Tidak ada"}\n*Blog :* ${res.blog || "Tidak ada"}\n*Location :* ${res.location || "Tidak ada"}\n*Email :* ${res.email || "Tidak ada"}\n*Public Repo :* ${res.public_repos ?? 0}\n*Public Gists :* ${res.public_gists ?? 0}\n*Followers :* ${res.followers ?? 0}\n*Following :* ${res.following ?? 0}\n*Created At :* ${res.created_at || "-"} *Updated At :* ${res.updated_at || "-"}`,
 						});
+						setLimit(m, db);
 					} catch (e) {
 						m.reply("Username Tidak ditemukan!");
 					}
@@ -4702,7 +4686,7 @@ const sock = async (sock, m, store) => {
 					let sent = false;
 					let lastErr = null;
 					try {
-						const { result: flv } = await fetchApi("/download/ytmp3-flvto", { url: urlYt });
+						const { result: flv } = await naze.download.ytmp3Flvto({ url: urlYt });
 						if (flv?.link) {
 							const media = await downloadMediaBuffer(flv.link)
 								.then((r) => r.buffer)
@@ -4718,9 +4702,9 @@ const sock = async (sock, m, store) => {
 						lastErr = e;
 					}
 					if (!sent) {
-						for (const ep of ["/download/aio", "/download/aio2"]) {
+						for (const fetchAio of [() => naze.download.aio({ url: urlYt }), () => naze.download.aio2({ url: urlYt })]) {
 							try {
-								const { result: aio } = await fetchApi(ep, { url: urlYt });
+								const { result: aio } = await fetchAio();
 								const medias = Array.isArray(aio?.medias) ? aio.medias : [];
 								const aud = medias.find((x) => x.itag === 140 && x.url) || medias.find((x) => x.type === "audio" && /m4a|mp3/i.test(x.ext || x.extension || "") && x.url) || medias.find((x) => x.type === "audio" && x.url);
 								if (!aud?.url) continue;
@@ -4741,7 +4725,7 @@ const sock = async (sock, m, store) => {
 					}
 					if (!sent) {
 						try {
-							const { result: hasil } = await fetchApi("/download/youtube", { url: urlYt, format: "mp3" });
+							const { result: hasil } = await naze.download.youtube({ url: urlYt, quality: "audio", format: "mp3" });
 							const dlUrl = hasil?.download || hasil?.url;
 							if (dlUrl) {
 								await m.reply({ audio: { url: dlUrl }, mimetype: "audio/mpeg" });
@@ -4771,8 +4755,8 @@ const sock = async (sock, m, store) => {
 						setLimit(m, db);
 					} else {
 						console.log("[YTMP3 ERROR]", lastErr?.message || lastErr);
-						if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh audio YouTube. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-						if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh audio YouTube. " + global.mess.key);
+						if (getApiErrStatus(lastErr) === 401) return m.reply("Gagal mengunduh audio YouTube. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (getApiErrStatus(lastErr) === 429) return m.reply("Gagal mengunduh audio YouTube. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -4789,9 +4773,9 @@ const sock = async (sock, m, store) => {
 					m.react("⏳");
 					let sent = false;
 					let lastErr = null;
-					for (const ep of ["/download/aio", "/download/aio2"]) {
+					for (const fetchAio of [() => naze.download.aio({ url: urlYt }), () => naze.download.aio2({ url: urlYt })]) {
 						try {
-							const { result: aio } = await fetchApi(ep, { url: urlYt });
+							const { result: aio } = await fetchAio();
 							const medias = Array.isArray(aio?.medias) ? aio.medias : [];
 							const muxed = medias.find((x) => x.itag === 22 && x.url) || medias.find((x) => x.type === "video" && x.is_audio && x.url) || medias.find((x) => x.itag === 18 && x.url);
 							if (!muxed?.url) continue;
@@ -4812,7 +4796,7 @@ const sock = async (sock, m, store) => {
 					}
 					if (!sent) {
 						try {
-							const { result: hasil } = await fetchApi("/download/youtube", { url: urlYt, format: "720" });
+							const { result: hasil } = await naze.download.youtube({ url: urlYt, quality: "720", format: "mp4" });
 							const dlUrl = hasil?.download || hasil?.url;
 							if (dlUrl) {
 								await m.reply({
@@ -4844,8 +4828,8 @@ const sock = async (sock, m, store) => {
 						setLimit(m, db);
 					} else {
 						console.log("[YTMP4 ERROR]", lastErr?.message || lastErr);
-						if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh video YouTube. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-						if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh video YouTube. " + global.mess.key);
+						if (getApiErrStatus(lastErr) === 401) return m.reply("Gagal mengunduh video YouTube. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (getApiErrStatus(lastErr) === 429) return m.reply("Gagal mengunduh video YouTube. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -4866,9 +4850,16 @@ const sock = async (sock, m, store) => {
 						let mediaList = [];
 						let title = "-";
 						let lastErr = null;
-						for (const ep of ["/download/instagram2", "/download/instagram3", "/download/aio2", "/download/aio", "/download/instagram"]) {
+						const igProviders = [
+							() => naze.download.instagram2({ url: urlIg }),
+							() => naze.download.instagram3({ url: urlIg }),
+							() => naze.download.aio2({ url: urlIg }),
+							() => naze.download.aio({ url: urlIg }),
+							() => naze.download.instagram({ url: urlIg }),
+						];
+						for (const fetchIg of igProviders) {
 							try {
-								const hasil = await fetchApi(ep, { url: urlIg });
+								const hasil = await fetchIg();
 								const r = hasil?.result;
 								if (!r) continue;
 								const rawList = Array.isArray(r.media) ? r.media : Array.isArray(r.media_urls) ? r.media_urls : Array.isArray(r.medias) ? r.medias : Array.isArray(r) ? r : r.url ? [{ url: r.url, type: r.type }] : [];
@@ -4885,8 +4876,8 @@ const sock = async (sock, m, store) => {
 							}
 						}
 						if (!mediaList.length) {
-							if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh Instagram. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-							if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh Instagram. " + global.mess.key);
+							if (getApiErrStatus(lastErr) === 401) return m.reply("Gagal mengunduh Instagram. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+							if (getApiErrStatus(lastErr) === 429) return m.reply("Gagal mengunduh Instagram. " + global.mess.key);
 							return m.reply("Media Tidak ditemukan!");
 						}
 						if (mediaList.length > 1) {
@@ -4912,8 +4903,8 @@ const sock = async (sock, m, store) => {
 						setLimit(m, db);
 					} catch (e) {
 						console.log("[IG ERROR]", e?.message || e);
-						if (e?.statusCode === 401) return m.reply("Gagal mengunduh Instagram. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-						if (e?.statusCode === 429) return m.reply("Gagal mengunduh Instagram. " + global.mess.key);
+						if (getApiErrStatus(e) === 401) return m.reply("Gagal mengunduh Instagram. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (getApiErrStatus(e) === 429) return m.reply("Gagal mengunduh Instagram. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -4946,7 +4937,7 @@ const sock = async (sock, m, store) => {
 							return String(val);
 						};
 						try {
-							const hasil = await fetchApi("/download/tiktok", { url: urlTt });
+							const hasil = await naze.download.tiktok({ url: urlTt });
 							const r = hasil?.result;
 							const dl = r?.download;
 							if (r && dl) {
@@ -4973,7 +4964,7 @@ const sock = async (sock, m, store) => {
 
 						if (!tt || (tt.type === "video" && !tt.video?.nowm_hd && !tt.video?.nowm) || (tt.type === "images" && !tt.images?.length)) {
 							try {
-								const hasil = await fetchApi("/download/ttdl", { url: urlTt });
+								const hasil = await naze.download.ttdl({ url: urlTt });
 								const r = hasil?.result;
 								if (r && (r.hdplay || r.play || r.wmplay || (Array.isArray(r.images) && r.images.length))) {
 									const imgs = Array.isArray(r.images) ? r.images.map((a) => (typeof a === "string" ? a : a?.url)).filter(Boolean) : [];
@@ -5000,7 +4991,7 @@ const sock = async (sock, m, store) => {
 
 						if (!tt || (tt.type === "video" && !tt.video?.nowm_hd && !tt.video?.nowm) || (tt.type === "images" && !tt.images?.length)) {
 							try {
-								const hasil = await fetchApi("/download/snaptik", { url: urlTt });
+								const hasil = await naze.download.snaptik({ url: urlTt });
 								const r = hasil?.result;
 								if (r && (r.hdDownloadUrl || r.downloadUrl)) {
 									tt = {
@@ -5075,8 +5066,8 @@ const sock = async (sock, m, store) => {
 						setLimit(m, db);
 					} catch (e) {
 						console.log("[TIKTOK ERROR]", e?.message || e);
-						if (e?.statusCode === 401) return m.reply("Gagal mengunduh TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-						if (e?.statusCode === 429) return m.reply("Gagal mengunduh TikTok. " + global.mess.key);
+						if (getApiErrStatus(e) === 401) return m.reply("Gagal mengunduh TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (getApiErrStatus(e) === 429) return m.reply("Gagal mengunduh TikTok. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -5096,22 +5087,22 @@ const sock = async (sock, m, store) => {
 						let musicUrl = "";
 						let lastErr = null;
 						try {
-							const hasil = await fetchApi("/download/tiktok", { url: urlTt });
+							const hasil = await naze.download.tiktok({ url: urlTt });
 							musicUrl = typeof hasil?.result?.download?.music === "string" ? hasil.result.download.music : hasil?.result?.download?.music?.url || "";
 						} catch (err) {
 							lastErr = err;
 						}
 						if (!musicUrl) {
 							try {
-								const hasil = await fetchApi("/download/ttdl", { url: urlTt });
+								const hasil = await naze.download.ttdl({ url: urlTt });
 								musicUrl = hasil?.result?.music || hasil?.result?.music_info?.play || "";
 							} catch (err) {
 								lastErr = err;
 							}
 						}
 						if (!musicUrl) {
-							if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh audio TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-							if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh audio TikTok. " + global.mess.key);
+							if (getApiErrStatus(lastErr) === 401) return m.reply("Gagal mengunduh audio TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+							if (getApiErrStatus(lastErr) === 429) return m.reply("Gagal mengunduh audio TikTok. " + global.mess.key);
 							return m.reply("Audio TikTok tidak ditemukan!");
 						}
 						const audioBuf = await downloadMediaBuffer(musicUrl)
@@ -5124,8 +5115,8 @@ const sock = async (sock, m, store) => {
 						setLimit(m, db);
 					} catch (e) {
 						console.log("[TTMP3 ERROR]", e?.message || e);
-						if (e?.statusCode === 401) return m.reply("Gagal mengunduh audio TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-						if (e?.statusCode === 429) return m.reply("Gagal mengunduh audio TikTok. " + global.mess.key);
+						if (getApiErrStatus(e) === 401) return m.reply("Gagal mengunduh audio TikTok. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (getApiErrStatus(e) === 429) return m.reply("Gagal mengunduh audio TikTok. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -5149,9 +5140,9 @@ const sock = async (sock, m, store) => {
 					try {
 						let fb = null;
 						let lastErr = null;
-						for (const ep of ["/download/aio2", "/download/aio"]) {
+						for (const fetchAio of [() => naze.download.aio2({ url: urlFb }), () => naze.download.aio({ url: urlFb })]) {
 							try {
-								const hasil = await fetchApi(ep, { url: urlFb });
+								const hasil = await fetchAio();
 								const medias = Array.isArray(hasil?.result?.medias) ? hasil.result.medias.filter((x) => x?.url) : [];
 								if (medias.length) {
 									const hdItem = medias.find((x) => /hd|720|1080/i.test(String(x.quality || "")));
@@ -5169,7 +5160,7 @@ const sock = async (sock, m, store) => {
 						}
 						if (!fb) {
 							try {
-								const hasil = await fetchApi("/download/facebook", { url: urlFb });
+								const hasil = await naze.download.facebook({ url: urlFb });
 								if (hasil?.result?.hd || hasil?.result?.sd) {
 									fb = { title: hasil.result.title || "Facebook Video", hd: hasil.result.hd || "", sd: hasil.result.sd || "" };
 								}
@@ -5179,8 +5170,8 @@ const sock = async (sock, m, store) => {
 						}
 						const candidates = fb ? [fb.hd, fb.sd].filter(Boolean) : [];
 						if (!candidates.length) {
-							if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh Facebook. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-							if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh Facebook. " + global.mess.key);
+							if (getApiErrStatus(lastErr) === 401) return m.reply("Gagal mengunduh Facebook. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+							if (getApiErrStatus(lastErr) === 429) return m.reply("Gagal mengunduh Facebook. " + global.mess.key);
 							return m.reply("Video Tidak ditemukan!");
 						}
 						let sentFb = false;
@@ -5198,8 +5189,8 @@ const sock = async (sock, m, store) => {
 						setLimit(m, db);
 					} catch (e) {
 						console.log("[FB ERROR]", e?.message || e);
-						if (e?.statusCode === 401) return m.reply("Gagal mengunduh Facebook. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-						if (e?.statusCode === 429) return m.reply("Gagal mengunduh Facebook. " + global.mess.key);
+						if (getApiErrStatus(e) === 401) return m.reply("Gagal mengunduh Facebook. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (getApiErrStatus(e) === 429) return m.reply("Gagal mengunduh Facebook. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -5217,7 +5208,7 @@ const sock = async (sock, m, store) => {
 						let res = null;
 						let lastErr = null;
 						try {
-							const data = await fetchApi("/download/mediafire", { url: urlMf });
+							const data = await naze.download.mediafire({ url: urlMf });
 							if (data?.result?.link) {
 								res = { filename: data.result.filename || "file", size: data.result.size || "-", link: data.result.link };
 							}
@@ -5226,7 +5217,7 @@ const sock = async (sock, m, store) => {
 						}
 						if (!res?.link) {
 							try {
-								const data = await fetchApi("/download/mediafire/download", { url: urlMf });
+								const data = await naze.download.mediafireDownload({ url: urlMf });
 								if (data?.result?.downloadUrl) {
 									res = { filename: data.result.fileName || "file", size: data.result.fileSize || "-", link: data.result.downloadUrl };
 								}
@@ -5239,8 +5230,8 @@ const sock = async (sock, m, store) => {
 						setLimit(m, db);
 					} catch (e) {
 						console.log("[MEDIAFIRE ERROR]", e?.message || e);
-						if (e?.statusCode === 401) return m.reply("Gagal mengunduh MediaFire. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-						if (e?.statusCode === 429) return m.reply("Gagal mengunduh MediaFire. " + global.mess.key);
+						if (getApiErrStatus(e) === 401) return m.reply("Gagal mengunduh MediaFire. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (getApiErrStatus(e) === 429) return m.reply("Gagal mengunduh MediaFire. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -5258,13 +5249,13 @@ const sock = async (sock, m, store) => {
 						let trackTitle = "";
 						let lastErr = null;
 						const spEndpoints = [
-							["/download/spotify", (r) => ({ url: r?.download, title: r?.name })],
-							["/download/spotify2", (r) => ({ url: r?.downloadUrl, title: r?.title })],
-							["/download/spotify/download", (r) => ({ url: r?.download_url, title: r?.title })],
+							[() => naze.download.spotify({ url: urlSp }), (r) => ({ url: r?.download, title: r?.name })],
+							[() => naze.download.spotify2({ url: urlSp }), (r) => ({ url: r?.downloadUrl, title: r?.title })],
+							[() => naze.download.spotifyDownload({ url: urlSp }), (r) => ({ url: r?.download_url, title: r?.title })],
 						];
-						for (const [ep, pick] of spEndpoints) {
+						for (const [fetchSp, pick] of spEndpoints) {
 							try {
-								const { result } = await fetchApi(ep, { url: urlSp });
+								const { result } = await fetchSp();
 								const picked = pick(result);
 								if (picked?.url && /^https?:\/\//i.test(picked.url)) {
 									audioUrl = picked.url;
@@ -5276,8 +5267,8 @@ const sock = async (sock, m, store) => {
 							}
 						}
 						if (!audioUrl) {
-							if (lastErr?.statusCode === 401) return m.reply("Gagal mengunduh Spotify. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-							if (lastErr?.statusCode === 429) return m.reply("Gagal mengunduh Spotify. " + global.mess.key);
+							if (getApiErrStatus(lastErr) === 401) return m.reply("Gagal mengunduh Spotify. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+							if (getApiErrStatus(lastErr) === 429) return m.reply("Gagal mengunduh Spotify. " + global.mess.key);
 							return m.reply("❌ Gagal mengunduh lagu dari Spotify. Pastikan link valid atau coba lagi nanti.");
 						}
 						const audioBuf = await downloadMediaBuffer(audioUrl)
@@ -5295,8 +5286,8 @@ const sock = async (sock, m, store) => {
 						setLimit(m, db);
 					} catch (e) {
 						console.log("[SPOTIFYDL ERROR]", e?.message || e);
-						if (e?.statusCode === 401) return m.reply("Gagal mengunduh Spotify. Apikey Naze tidak valid — ganti dengan *.setapikey*");
-						if (e?.statusCode === 429) return m.reply("Gagal mengunduh Spotify. " + global.mess.key);
+						if (getApiErrStatus(e) === 401) return m.reply("Gagal mengunduh Spotify. Apikey Naze tidak valid — ganti dengan *.setapikey*");
+						if (getApiErrStatus(e) === 429) return m.reply("Gagal mengunduh Spotify. " + global.mess.key);
 						m.reply(global.mess.fail);
 					}
 				}
@@ -5305,37 +5296,37 @@ const sock = async (sock, m, store) => {
 			// Quotes Menu
 			case "motivasi":
 				{
-					const hasil = await fetchApi("/random/motivasi");
+					const hasil = await naze.random.motivasi();
 					m.reply(hasil.result);
 				}
 				break;
 			case "bijak":
 				{
-					const hasil = await fetchApi("/random/bijak");
+					const hasil = await naze.random.bijak();
 					m.reply(hasil.result);
 				}
 				break;
 			case "dare":
 				{
-					const hasil = await fetchApi("/random/dare");
+					const hasil = await naze.random.dare();
 					m.reply(hasil.result);
 				}
 				break;
 			case "quotes":
 				{
-					const { result: hasil } = await fetchApi("/random/quotes");
+					const { result: hasil } = await naze.random.quotes();
 					m.reply(`_${hasil.quotes}_\n\n*- ${hasil.author}*`);
 				}
 				break;
 			case "truth":
 				{
-					const hasil = await fetchApi("/random/truth");
+					const hasil = await naze.random.truth();
 					m.reply(`_${hasil.result}_`);
 				}
 				break;
 			case "renungan":
 				{
-					const hasil = await fetchApi("/random/renungan");
+					const hasil = await naze.random.renungan();
 					m.reply(hasil.result, {
 						contextInfo: {
 							forwardingScore: 10,
@@ -5346,7 +5337,7 @@ const sock = async (sock, m, store) => {
 				break;
 			case "bucin":
 				{
-					const hasil = await fetchApi("/random/bucin");
+					const hasil = await naze.random.bucin();
 					m.reply(hasil.result);
 				}
 				break;
@@ -5374,8 +5365,17 @@ const sock = async (sock, m, store) => {
 				{
 					try {
 						if (!isNsfw && text === "nsfw") return m.reply("Filter Nsfw Sedang Aktif!");
-						const res = await fetchJson("https://api.waifu.pics/" + (text === "nsfw" ? "nsfw" : "sfw") + "/" + command);
-						await sock.sendFileUrl(m.chat, res.url, "Random Waifu", m);
+						const waifuType = text === "nsfw" ? "nsfw" : "sfw";
+						const res = command === "neko" ? await naze.random.neko({ type: waifuType }) : await naze.random.waifu({ type: waifuType });
+						const label = command === "neko" ? "Random Neko" : "Random Waifu";
+						if (isNazeMedia(res) || Buffer.isBuffer(res) || res instanceof Uint8Array) {
+							if (res.length === 0) throw new Error("Empty media response");
+							await m.reply({ image: Buffer.from(res), caption: label });
+						} else {
+							const imgUrl = res?.result?.url || res?.url || (typeof res?.result === "string" ? res.result : "");
+							if (!imgUrl || !/^https?:\/\//i.test(imgUrl)) throw new Error("Invalid media URL");
+							await sock.sendFileUrl(m.chat, imgUrl, label, m);
+						}
 						setLimit(m, db);
 					} catch (e) {
 						m.reply("Server sedang offline!");
@@ -5568,7 +5568,7 @@ const sock = async (sock, m, store) => {
 				{
 					if (!text) return m.reply(`Example : ${prefix + command} nama lu`);
 					try {
-						const { result: hasil } = await fetchApi("/primbon/cekkhodam");
+						const { result: hasil } = await naze.primbon.cekkhodam();
 						m.reply(`Khodam dari *${text}* adalah *${hasil.nama}*\n_${hasil.deskripsi}_`);
 					} catch (e) {
 						m.reply(pickRandom(["Dokter Indosiar", "Sigit Rendang", "Ustadz Sinetron", "Bocil epep"]));
@@ -5793,7 +5793,7 @@ const sock = async (sock, m, store) => {
 			case "tekateki":
 				{
 					if (iGame(tekateki, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/tekateki");
+					const { result: hasil } = await naze.games.tekateki();
 					let { key } = await m.reply(`🎮 Teka Teki Berikut :\n\n${hasil.soal}\n\nWaktu : 60s\nHadiah *+3499*`);
 					tekateki[m.chat + key.id] = {
 						jawaban: hasil.jawaban.toLowerCase(),
@@ -5809,7 +5809,7 @@ const sock = async (sock, m, store) => {
 			case "tebaklirik":
 				{
 					if (iGame(tebaklirik, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/tebaklirik");
+					const { result: hasil } = await naze.games.tebaklirik();
 					let { key } = await m.reply(`🎮 Tebak Lirik Berikut :\n\n${hasil.soal}\n\nWaktu : 90s\nHadiah *+4299*`);
 					tebaklirik[m.chat + key.id] = {
 						jawaban: hasil.jawaban.toLowerCase(),
@@ -5825,7 +5825,7 @@ const sock = async (sock, m, store) => {
 			case "tebakkata":
 				{
 					if (iGame(tebakkata, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/tebakkata");
+					const { result: hasil } = await naze.games.tebakkata();
 					let { key } = await m.reply(`🎮 Tebak Kata Berikut :\n\n${hasil.soal}\n\nWaktu : 60s\nHadiah *+3499*`);
 					tebakkata[m.chat + key.id] = {
 						jawaban: hasil.jawaban.toLowerCase(),
@@ -5841,7 +5841,7 @@ const sock = async (sock, m, store) => {
 			case "family100":
 				{
 					if (family100.hasOwnProperty(m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/family100");
+					const { result: hasil } = await naze.games.family100();
 					let { key } = await m.reply(`🎮 Tebak Kata Berikut :\n\n${hasil.soal}\n\nWaktu : 5m\nHadiah *+3499*`);
 					family100[m.chat] = {
 						soal: hasil.soal,
@@ -5859,7 +5859,7 @@ const sock = async (sock, m, store) => {
 			case "susunkata":
 				{
 					if (iGame(susunkata, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/susunkata");
+					const { result: hasil } = await naze.games.susunkata();
 					let { key } = await m.reply(`🎮 Susun Kata Berikut :\n\n${hasil.soal}\nTipe : ${hasil.tipe}\n\nWaktu : 60s\nHadiah *+2989*`);
 					susunkata[m.chat + key.id] = {
 						jawaban: hasil.jawaban.toLowerCase(),
@@ -5875,7 +5875,7 @@ const sock = async (sock, m, store) => {
 			case "tebakkimia":
 				{
 					if (iGame(tebakkimia, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/tebakkimia");
+					const { result: hasil } = await naze.games.tebakkimia();
 					let { key } = await m.reply(`🎮 Tebak Kimia Berikut :\n\n${hasil.unsur}\n\nWaktu : 60s\nHadiah *+3499*`);
 					tebakkimia[m.chat + key.id] = {
 						jawaban: hasil.lambang.toLowerCase(),
@@ -5891,7 +5891,7 @@ const sock = async (sock, m, store) => {
 			case "caklontong":
 				{
 					if (iGame(caklontong, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/caklontong");
+					const { result: hasil } = await naze.games.caklontong();
 					let { key } = await m.reply(`🎮 Jawab Pertanyaan Berikut :\n\n${hasil.soal}\n\nWaktu : 60s\nHadiah *+9999*`);
 					caklontong[m.chat + key.id] = {
 						...hasil,
@@ -5908,7 +5908,7 @@ const sock = async (sock, m, store) => {
 			case "tebaknegara":
 				{
 					if (iGame(tebaknegara, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/tebaknegara");
+					const { result: hasil } = await naze.games.tebaknegara();
 					let { key } = await m.reply(`🎮 Tebak Negara Dari Tempat Berikut :\n\n*Tempat : ${hasil.tempat}*\n\nWaktu : 60s\nHadiah *+3499*`);
 					tebaknegara[m.chat + key.id] = {
 						jawaban: hasil.negara.toLowerCase(),
@@ -5924,7 +5924,7 @@ const sock = async (sock, m, store) => {
 			case "tebakgambar":
 				{
 					if (iGame(tebakgambar, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/tebakgambar");
+					const { result: hasil } = await naze.games.tebakgambar();
 					let { key } = await sock.sendFileUrl(m.chat, hasil.img, `🎮 Tebak Gambar Berikut :\n\n${hasil.deskripsi}\n\nWaktu : 60s\nHadiah *+3499*`, m);
 					tebakgambar[m.chat + key.id] = {
 						jawaban: hasil.jawaban.toLowerCase(),
@@ -5940,7 +5940,7 @@ const sock = async (sock, m, store) => {
 			case "tebakbendera":
 				{
 					if (iGame(tebakbendera, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/games/tebakbendera");
+					const { result: hasil } = await naze.games.tebakbendera();
 					let { key } = await m.reply(`🎮 Tebak Bendera Berikut :\n\n*Bendera : ${hasil.bendera}*\n\nWaktu : 60s\nHadiah *+3499*`);
 					tebakbendera[m.chat + key.id] = {
 						jawaban: hasil.negara.toLowerCase(),
@@ -5958,7 +5958,7 @@ const sock = async (sock, m, store) => {
 			case "colorblind":
 				{
 					if (iGame(tebakangka, m.chat)) return m.reply("Masih Ada Sesi Yang Belum Diselesaikan!");
-					const { result: hasil } = await fetchApi("/random/color-blind");
+					const { result: hasil } = await naze.random.colorBlind();
 					let { key } = await m.reply({
 						image: { url: hasil.color_blind[0] },
 						caption: `Pilih Jawaban Yang Benar!\nLevel : ${hasil.lv}\nPilihan: ${[hasil.number, ...hasil.similar].sort(() => Math.random() - 0.5).join(", ")}`,
@@ -6102,7 +6102,8 @@ const sock = async (sock, m, store) => {
 								];
 								for (let url of boardUrls) {
 									try {
-										const { data } = { data: await global.fetchApi(url, {}, { buffer: true }) };
+										const data = await getBuffer(url);
+										if (!Buffer.isBuffer(data)) throw new Error("Invalid chess board response");
 										let { key } = await m.reply({
 											image: data,
 											caption: `♟️${command.toUpperCase()} GAME\n\nGiliran: @${m.sender.split("@")[0]}\n\nReply Pesan Ini untuk lanjut bermain!\nExample: from to -> b1 c3`,
@@ -6131,7 +6132,8 @@ const sock = async (sock, m, store) => {
 								for (let url of boardUrls) {
 									try {
 										chess[m.chat].turn = chess[m.chat].turn === m.sender ? m.sender : nextPlayer;
-										const { data } = { data: await global.fetchApi(url, {}, { buffer: true }) };
+										const data = await getBuffer(url);
+										if (!Buffer.isBuffer(data)) throw new Error("Invalid chess board response");
 										let { key } = await m.reply({
 											image: data,
 											caption: `♟️CHESS GAME\n\nGiliran: @${chess[m.chat].turn.split("@")[0]}\n\nReply Pesan Ini untuk lanjut bermain!\nExample: from to -> b1 c3`,
@@ -6215,7 +6217,8 @@ const sock = async (sock, m, store) => {
 								];
 								for (let url of boardUrls) {
 									try {
-										const { data } = { data: await global.fetchApi(url, {}, { buffer: true }) };
+										const data = await getBuffer(url);
+										if (!Buffer.isBuffer(data)) throw new Error("Invalid chess board response");
 										let { key } = await m.reply({
 											image: data,
 											caption: `♟️CHESS GAME\n\nGiliran: @${chess[m.sender].turn.split("@")[0]}\n\nReply Pesan Ini untuk lanjut bermain!\nExample: from to -> b1 c3`,
@@ -7282,23 +7285,24 @@ const sock = async (sock, m, store) => {
 			}
 		}
 		const errorUrl = e?.url || e?.config?.url || e?.request?.host || "";
-		const isAxiosError = Boolean(e?.isAxiosError || e?.config || e?.response || (typeof errorUrl === "string" && errorUrl.length > 0));
-		const statusCode = e?.response?.status || e?.statusCode || e?.data;
-		if (statusCode === 500) {
+		const isNazeErr = e instanceof NazeError || errorUrl.includes("naze.dev") || errorUrl.includes("nazedev-api.hf.space") || errorUrl.includes("api.naze.biz.id");
+		const isHttpError = Boolean(isNazeErr || e?.isAxiosError || e?.config || e?.response || (typeof errorUrl === "string" && errorUrl.length > 0));
+		const statusCode = getApiErrStatus(e) || e?.upstreamStatus || e?.data;
+		if (statusCode >= 500 && statusCode < 600) {
 			m.reply("Server API Error: Terjadi gangguan pada server tujuan.");
 		} else if (statusCode === 429) {
-			if (errorUrl.includes("naze.dev") || errorUrl.includes("api.naze.biz.id")) {
+			if (isNazeErr) {
 				return m.reply("Limit Reached: " + mess.key);
 			} else m.reply("Limit Reached (Sistem/WA): Terlalu banyak permintaan.\nLog Error Telah dikirim ke Owner");
 		} else if (statusCode === 403) {
-			if (isAxiosError) {
-				if (errorUrl.includes("naze.dev") || errorUrl.includes("api.naze.biz.id")) {
+			if (isHttpError) {
+				if (isNazeErr) {
 					return m.reply("Akses Khusus Premium!");
 				} else m.reply("API Error: Akses ke server API ditolak (403 Forbidden).");
 			} else console.log(chalk.yellowBright("[SYSTEM] Akses grup ditolak (Baileys 403 / Forbidden)."));
 		} else if (statusCode === 401) {
-			if (isAxiosError) {
-				if (errorUrl.includes("naze.dev") || errorUrl.includes("api.naze.biz.id")) {
+			if (isHttpError) {
+				if (isNazeErr) {
 					return m.reply("Invalid Apikey!");
 				} else m.reply("API Error: Akses ke server API ditolak (401 Unauthorized).");
 			} else console.log(chalk.yellowBright("[SYSTEM] Akses ditolak (401 Unauthorized)."));
