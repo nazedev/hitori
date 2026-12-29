@@ -12,6 +12,7 @@ import { Boom } from "@hapi/boom";
 import NodeCache from "node-cache";
 import { fileURLToPath } from "url";
 import qrcode from "qrcode-terminal";
+import { isNazeMedia } from "naze-api";
 import { parsePhoneNumber } from "awesome-phonenumber";
 import baileys, { DisconnectReason, fetchLatestWaWebVersion } from "baileys";
 
@@ -20,7 +21,7 @@ import { useCustomAuthState, createSocketConfig, closeAuthConnections } from "./
 import { showBanner, logSuccess, logInfo } from "./src/cli/helpers.js";
 import { dataBase, cmdDel, checkStatus, checkExpired } from "./src/database.js";
 import { GroupParticipantsUpdate, MessagesUpsert, Solving, updateLidMapping } from "./src/message.js";
-import { assertInstalled, customDispatcher, compressMessage, decompressMessage, rotateBackups, resolveTimeZone, getUptime } from "./lib/function.js";
+import { assertInstalled, customDispatcher, compressMessage, decompressMessage, rotateBackups, resolveTimeZone, getUptime, getNazeClient } from "./lib/function.js";
 
 rotateBackups("./backup", 5);
 
@@ -50,107 +51,128 @@ if (global.dns_use === "custom") {
 	}
 }
 
-global.fetchApi = async (endpoint = "/", data = {}, options = {}) => {
-	return new Promise(async (resolve, reject) => {
-		try {
-			const apiList = Object.keys(global.APIs);
-			if (options.api !== undefined) {
-				if (typeof options.api !== "number" || options.api < 1 || options.api > apiList.length) {
-					return reject(new Error(`[Fetch Error] Parameter { api: ${options.api} } tidak terdaftar. Harap gunakan angka 1 hingga ${apiList.length}.`));
-				}
-			}
-			const apiName = typeof options.api === "number" ? apiList[options.api - 1] : options.name;
-			const base = apiName ? global.APIs[apiName] || apiName : global.APIs.naze;
-			const apikey = global.APIKeys[base] || "";
-			let method = (options.method || "GET").toUpperCase();
-			const cleanBase = base.replace(/\/+$/, "");
-			const cleanEndpoint = endpoint.startsWith("/") ? endpoint : "/" + endpoint;
-			let url = cleanBase + cleanEndpoint;
-			let payload = null;
-			let headers = options.headers || {
-				"user-agent": "Mozilla/5.0 (Linux; Android 15)",
-			};
-			const isForm = options.form || data instanceof FormData;
-			const hasAuthHeader = Boolean(options.headers?.["Authorization"] || options.headers?.["authorization"]);
-			if (apikey && !hasAuthHeader && !headers["x-api-key"]) {
-				headers = { ...headers, "x-api-key": apikey };
-			}
-			if (isForm) {
-				payload = data;
-				method = "POST";
-				headers = {
-					...(hasAuthHeader ? {} : { apikey }),
-					...headers,
-				};
-			} else if (method !== "GET") {
-				payload = JSON.stringify({
-					...data,
-					...(hasAuthHeader ? {} : { apikey }),
-				});
-				headers["content-type"] = "application/json";
-			} else {
-				url += "?" + new URLSearchParams({ ...data, ...(hasAuthHeader ? {} : { apikey }) }).toString();
-			}
-			const fetchOptions = { method, headers, dispatcher: customDispatcher, signal: options.signal || AbortSignal.timeout(options.timeout || 60000) };
-			if (method !== "GET" && method !== "HEAD") fetchOptions.body = payload;
-			const res = await fetch(url, fetchOptions);
-			if (!res.ok) {
-				let errorData = "";
-				try {
-					errorData = await res.text();
-				} catch (e) {}
-				const err = new Error(`API Request Failed!\nURL: ${url}\nStatus: ${res.status} ${res.statusText}\nResponse: ${errorData || "No error message provided by server."}`);
-				err.statusCode = res.status;
-				err.url = url;
-				err.responseText = errorData;
-				throw err;
-			}
+global.naze = getNazeClient();
 
-			if (options.stream) {
-				let ext = options.ext;
-				if (typeof options.stream !== "string" && !ext) {
-					const contentDisp = res.headers.get("content-disposition");
-					const contentType = res.headers.get("content-type");
-					if (contentDisp && contentDisp.includes("filename=")) {
-						const match = contentDisp.match(/filename="?([^"]+)"?/);
-						if (match && match[1]) {
-							ext = match[1].split(".").pop();
-						}
+global.fetchApi = async (endpoint = "/", data = {}, options = {}) => {
+	const apiList = Object.keys(global.APIs || {});
+	if (options.api !== undefined && (typeof options.api !== "number" || options.api < 1 || options.api > apiList.length)) {
+		throw new Error(`[Fetch Error] Parameter { api: ${options.api} } tidak terdaftar. Harap gunakan angka 1 hingga ${apiList.length}.`);
+	}
+	const isFullUrl = /^https?:\/\//i.test(endpoint);
+	const apiName = typeof options.api === "number" ? apiList[options.api - 1] : options.name;
+	const isNazeTarget = !isFullUrl && (!apiName || apiName === "naze" || apiName === global.APIs?.naze);
+
+	if (isNazeTarget) {
+		const client = getNazeClient();
+		const isForm = Boolean(options.form || data instanceof FormData);
+		const method = isForm ? "POST" : (options.method || "GET").toUpperCase();
+		const cleanEndpoint = endpoint.startsWith("/") ? endpoint : "/" + endpoint;
+		const reqOpts = { method, url: cleanEndpoint, headers: options.headers };
+		if (isForm) {
+			if (data instanceof FormData) {
+				const formObj = {};
+				for (const [k, v] of data.entries()) {
+					if (Object.prototype.hasOwnProperty.call(formObj, k)) {
+						formObj[k] = Array.isArray(formObj[k]) ? [...formObj[k], v] : [formObj[k], v];
+					} else {
+						formObj[k] = v;
 					}
-					if (!ext && contentType) {
-						ext = contentType.split("/")[1]?.split(";")[0];
-						if (ext === "jpeg") ext = "jpg";
-					}
-					ext = ext || "tmp";
 				}
-				let streamPath = typeof options.stream === "string" ? options.stream : path.join(process.cwd(), "database/temp", "temp-" + Date.now() + "." + ext);
-				const writeStream = fs.createWriteStream(streamPath);
-				const webStream = Readable.fromWeb(res.body);
-				const onStreamError = (err) => {
-					try {
-						writeStream.destroy();
-					} catch {}
-					fs.promises.unlink(streamPath).catch(() => {});
-					reject(err);
-				};
-				webStream.on("error", onStreamError);
-				writeStream.on("error", onStreamError);
-				writeStream.on("finish", () => resolve(streamPath));
-				webStream.pipe(writeStream);
+				reqOpts.formData = formObj;
 			} else {
-				if (options.buffer) {
-					resolve(Buffer.from(await res.arrayBuffer()));
-				} else {
-					const responseType = options.responseType || options.type || "json";
-					if (responseType === "json") resolve(await res.json());
-					else if (responseType === "text") resolve(await res.text());
-					else resolve(await res.arrayBuffer());
-				}
+				reqOpts.formData = data;
 			}
-		} catch (e) {
-			reject(e);
+			reqOpts.mediaType = "multipart/form-data";
+		} else if (method !== "GET" && method !== "HEAD") {
+			reqOpts.body = data;
+			reqOpts.mediaType = "application/json";
+		} else if (data && Object.keys(data).length > 0) {
+			reqOpts.query = data;
 		}
+		const result = await client.request(reqOpts);
+		if (options.stream && (isNazeMedia(result) || Buffer.isBuffer(result) || result instanceof Uint8Array)) {
+			const ext = options.ext || (isNazeMedia(result) ? result.extension : "") || "tmp";
+			const streamPath = typeof options.stream === "string" ? options.stream : path.join(process.cwd(), "database/temp", `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`);
+			if (isNazeMedia(result)) return await result.save(streamPath);
+			await fs.promises.mkdir(path.dirname(streamPath), { recursive: true });
+			await fs.promises.writeFile(streamPath, result);
+			return streamPath;
+		}
+		if (options.buffer && (isNazeMedia(result) || Buffer.isBuffer(result) || result instanceof Uint8Array)) {
+			return Buffer.from(result);
+		}
+		return result;
+	}
+
+	const base = isFullUrl ? "" : apiName ? global.APIs[apiName] || apiName : global.APIs.naze;
+	const apikey = base ? global.APIKeys?.[base] || "" : "";
+	const isForm = Boolean(options.form || data instanceof FormData);
+	const method = isForm ? "POST" : (options.method || "GET").toUpperCase();
+	let url = isFullUrl ? endpoint : base.replace(/\/+$/, "") + (endpoint.startsWith("/") ? endpoint : "/" + endpoint);
+	let headers = options.headers || { "user-agent": "Mozilla/5.0 (Linux; Android 15)" };
+	const hasAuthHeader = Boolean(options.headers?.["Authorization"] || options.headers?.["authorization"]);
+	if (apikey && !hasAuthHeader && !headers["x-api-key"]) headers = { ...headers, "x-api-key": apikey };
+	let body;
+	if (isForm) {
+		body = data;
+		if (apikey && !hasAuthHeader) headers = { apikey, ...headers };
+	} else if (method !== "GET" && method !== "HEAD") {
+		body = JSON.stringify({ ...data, ...(apikey && !hasAuthHeader ? { apikey } : {}) });
+		headers = { ...headers, "content-type": "application/json" };
+	} else {
+		const qs = new URLSearchParams({ ...data, ...(apikey && !hasAuthHeader ? { apikey } : {}) }).toString();
+		if (qs) url += (url.includes("?") ? "&" : "?") + qs;
+	}
+	const res = await fetch(url, {
+		method,
+		headers,
+		...(method !== "GET" && method !== "HEAD" ? { body } : {}),
+		dispatcher: customDispatcher,
+		signal: options.signal || AbortSignal.timeout(options.timeout || 60000),
 	});
+	if (!res.ok) {
+		const errorData = await res.text().catch(() => "");
+		const err = new Error(`API Request Failed!\nURL: ${url}\nStatus: ${res.status} ${res.statusText}\nResponse: ${errorData || "No error message provided by server."}`);
+		err.status = res.status;
+		err.statusCode = res.status;
+		err.url = url;
+		err.responseText = errorData;
+		throw err;
+	}
+	if (options.stream) {
+		let ext = options.ext;
+		if (typeof options.stream !== "string" && !ext) {
+			const contentDisp = res.headers.get("content-disposition");
+			const contentType = res.headers.get("content-type");
+			if (contentDisp?.includes("filename=")) ext = contentDisp.match(/filename="?([^"]+)"?/)?.[1]?.split(".").pop();
+			if (!ext && contentType) ext = contentType.split("/")[1]?.split(";")[0];
+			if (ext === "jpeg") ext = "jpg";
+			ext = ext || "tmp";
+		}
+		const streamPath = typeof options.stream === "string" ? options.stream : path.join(process.cwd(), "database/temp", `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`);
+		if (!res.body) throw new Error("Response body is empty");
+		await fs.promises.mkdir(path.dirname(streamPath), { recursive: true });
+		const writeStream = fs.createWriteStream(streamPath);
+		const webStream = Readable.fromWeb(res.body);
+		return await new Promise((resolve, reject) => {
+			const onStreamError = (err) => {
+				try {
+					writeStream.destroy();
+				} catch {}
+				fs.promises.unlink(streamPath).catch(() => {});
+				reject(err);
+			};
+			webStream.on("error", onStreamError);
+			writeStream.on("error", onStreamError);
+			writeStream.on("finish", () => resolve(streamPath));
+			webStream.pipe(writeStream);
+		});
+	}
+	if (options.buffer) return Buffer.from(await res.arrayBuffer());
+	const responseType = options.responseType || options.type || "json";
+	if (responseType === "json") return await res.json();
+	if (responseType === "text") return await res.text();
+	return await res.arrayBuffer();
 };
 
 let mainPath = global.database.path || global.database.url || "nazedev";
