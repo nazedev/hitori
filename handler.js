@@ -1318,13 +1318,22 @@ const sock = async (sock, m, store) => {
 					if (args[0]?.toLowerCase() !== "true") {
 						return m.reply(`⚠️ Konfirmasi diperlukan! Perintah ini akan menyinkronkan file bot dengan GitHub dan menimpa perubahan lokal.\n\nKetik *${prefix + command} true* untuk melanjutkan.`);
 					}
-					m.reply(`*[BOT] Process Update And Upgrade...*`).then(() => {
-						try {
-							runUpdate();
-						} catch (e) {
-							process.exit(0);
+					if (global._isUpdating) return m.reply("⏳ Proses update sedang berlangsung, mohon tunggu...");
+					await m.reply("*[BOT] Memeriksa & memproses update...*");
+					const result = await runUpdate();
+					if (result?.status === "busy") return m.reply("⏳ Proses update sedang berlangsung, mohon tunggu...");
+					if (result?.status === "up_to_date") return m.reply(`✅ Bot sudah menggunakan versi terbaru (*v${result.localVersion}*).`);
+					if (result?.status === "updated") {
+						const installNote = result.installFailed ? "\n⚠️ Instalasi dependency otomatis gagal, silakan jalankan `npm install` manual jika diperlukan." : "";
+						if (typeof process.send === "function") {
+							await m.reply(`✅ Update berhasil (*v${result.fromVersion}* → *v${result.toVersion}*).${installNote}\n🔄 Merestart bot secara otomatis...`);
+							setTimeout(() => process.send("reset"), 1500);
+						} else {
+							await m.reply(`✅ Update berhasil (*v${result.fromVersion}* → *v${result.toVersion}*).${installNote}\nℹ️ Silakan restart bot secara manual agar seluruh perubahan aktif.`);
 						}
-					});
+						return;
+					}
+					return m.reply(`❌ Update gagal: ${result?.error || "Terjadi kesalahan"}${result?.rolledBack ? "\n↩️ Sistem berhasil dikembalikan ke versi sebelumnya." : ""}`);
 				}
 				break;
 			case "byq":
