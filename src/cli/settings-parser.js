@@ -30,6 +30,12 @@ const FIELD_MAP = {
 		pattern: /^(\s*global\.pairing_code\s*=\s*)(true|false)/,
 		serialize: (val) => (val ? "true" : "false"),
 	},
+	browser: {
+		pattern: /^(\s*global\.browser\s*=\s*)(['"].*?['"]|\[.*?\])/,
+		serialize: (val) => JSON.stringify(val),
+		insertAfter: /^\s*global\.pairing_code\s*=/,
+		formatNew: (val) => `global.browser = ${JSON.stringify(val)};`,
+	},
 	packname: {
 		pattern: /^(\s*global\.packname\s*=\s*)(['"].*?['"])/,
 		serialize: (val) => JSON.stringify(val),
@@ -160,6 +166,19 @@ export function writeSetting(key, value) {
 				break;
 			}
 		}
+	}
+
+	if (!written && field.insertAfter && field.formatNew) {
+		const anchorIdx = lines.findIndex((line) => field.insertAfter.test(line));
+		const newLine = field.formatNew(value);
+		if (anchorIdx !== -1) {
+			lines.splice(anchorIdx + 1, 0, newLine);
+		} else {
+			const watchIdx = lines.findIndex((line) => /fs\.watchFile/.test(line));
+			if (watchIdx !== -1) lines.splice(watchIdx, 0, newLine, "");
+			else lines.push(newLine);
+		}
+		written = true;
 	}
 
 	if (!written) {
