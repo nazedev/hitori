@@ -541,6 +541,7 @@ const watcher = chokidar.watch(nazePath, {
 });
 
 watcher.on("change", async (filePath) => {
+	if (global._isUpdating) return;
 	console.log(chalk.yellowBright(`[UPDATE] ${filePath}`));
 	await reloadHandler();
 });
