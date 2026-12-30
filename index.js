@@ -17,7 +17,7 @@ import { parsePhoneNumber } from "awesome-phonenumber";
 import baileys, { DisconnectReason, fetchLatestWaWebVersion } from "baileys";
 
 import { setupDashboard } from "./src/server.js";
-import { useCustomAuthState, createSocketConfig, closeAuthConnections } from "./src/auth.js";
+import { useCustomAuthState, createSocketConfig, closeAuthConnections, isAndroidBrowser } from "./src/auth.js";
 import { showBanner, logSuccess, logInfo } from "./src/cli/helpers.js";
 import { dataBase, cmdDel, checkStatus, checkExpired } from "./src/database.js";
 import { GroupParticipantsUpdate, MessagesUpsert, Solving, updateLidMapping } from "./src/message.js";
@@ -29,7 +29,8 @@ const WAConnection = baileys.default || baileys.makeWASocket || baileys;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const pairingCode = process.argv.includes("--qr") ? false : process.argv.includes("--pairing-code") || global.pairing_code;
+const isAndroidMode = isAndroidBrowser();
+const pairingCode = process.argv.includes("--qr") ? false : process.argv.includes("--pairing-code") ? true : isAndroidMode ? false : Boolean(global.pairing_code);
 const rl = readline.createInterface({
 	input: process.stdin,
 	output: process.stdout,
@@ -49,6 +50,10 @@ if (global.dns_use === "custom") {
 	} catch (e) {
 		logInfo("Failed to set custom DNS: " + e.message);
 	}
+}
+
+if (isAndroidMode) {
+	logInfo("Android companion mode active (requires QR login on personal WhatsApp accounts).");
 }
 
 global.naze = getNazeClient();
