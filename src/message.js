@@ -63,14 +63,103 @@ const extractPrefix = (body) => {
 	return emoji ? emoji[0] : "";
 };
 
+const MEDIA_UNAVAILABLE_RE = /No valid media URL or directPath|Cannot derive from empty media key|Invalid media directPath|Invalid media URL|Media URL is not on a WhatsApp media host/i;
+
+const isMediaSourceReady = (msg) => {
+	if (!msg || typeof msg !== "object") return false;
+	const hasKey = Boolean(msg.mediaKey && msg.mediaKey.length > 0);
+	if (!hasKey) return false;
+	const hasDirectPath = typeof msg.directPath === "string" && msg.directPath.startsWith("/") && !msg.directPath.startsWith("//");
+	const hasUrl = typeof msg.url === "string" && /^https:\/\//i.test(msg.url);
+	return hasDirectPath || hasUrl;
+};
+
+const createMediaUnavailableError = (isViewOnce = false) => {
+	const err = new Error(isViewOnce ? "View-once media unavailable on WhatsApp Web session" : "No valid media URL, directPath, or mediaKey present in message");
+	err.isMediaUnavailable = true;
+	err.isViewOnceRestricted = Boolean(isViewOnce);
+	return err;
+};
+
+const extractMediaFromMessageObj = (rawMessage) => {
+	if (!rawMessage || typeof rawMessage !== "object") return null;
+	const unwrapped = extractMessageContent(rawMessage) || rawMessage;
+	const type = getContentType(unwrapped) || getContentType(rawMessage);
+	if (!type) return null;
+	const body = unwrapped?.[type] || rawMessage?.[type];
+	if (!body || typeof body !== "object") return null;
+	return { body, type };
+};
+
 const prepareDownloadTarget = (message) => {
-	const msg = message.msg || message;
+	const raw = message?.msg || message;
+	const msg = raw && typeof raw === "object" ? { ...raw } : {};
 	msg.mediaKey = fixBytes(msg.mediaKey);
 	msg.fileSha256 = fixBytes(msg.fileSha256);
 	msg.fileEncSha256 = fixBytes(msg.fileEncSha256);
 	const mime = msg.mimetype || "";
-	const messageType = (message.type || mime.split("/")[0]).replace(/Message/gi, "");
+	const messageType = (message?.type || mime.split("/")[0] || "").replace(/Message/gi, "");
 	return { msg, mime, messageType };
+};
+
+const resolveDownloadTarget = async (message) => {
+	let target = prepareDownloadTarget(message);
+	const owner = message?._mediaOwner || (message?.key ? message : null);
+	let fullStored = null;
+
+	if (!isMediaSourceReady(target.msg) && owner?.id && owner?.chat && typeof global.loadMessage === "function") {
+		fullStored = await global.loadMessage(owner.chat, owner.id);
+		const storedMedia = extractMediaFromMessageObj(fullStored?.message);
+		if (storedMedia) {
+			const candidate = prepareDownloadTarget({ msg: storedMedia.body, type: storedMedia.type });
+			if (isMediaSourceReady(candidate.msg)) {
+				target = candidate;
+			}
+		}
+	}
+
+	if (!isMediaSourceReady(target.msg)) {
+		throw createMediaUnavailableError(Boolean(target.msg?.viewOnce || owner?.isViewOnce || fullStored?.key?.isViewOnce));
+	}
+
+	return { ...target, owner, fullStored };
+};
+
+const openMediaStream = async (sock, message) => {
+	const target = await resolveDownloadTarget(message);
+	try {
+		const stream = await downloadContentFromMessage(target.msg, target.messageType);
+		return { stream, ...target };
+	} catch (err) {
+		const status = err?.output?.statusCode || err?.statusCode || err?.status;
+		if ((status === 403 || status === 404 || status === 410) && typeof sock.updateMediaMessage === "function") {
+			let candidateMsg = target.fullStored;
+			if (!candidateMsg && target.owner?.id && target.owner?.chat && typeof global.loadMessage === "function") {
+				candidateMsg = await global.loadMessage(target.owner.chat, target.owner.id);
+			}
+			if (!candidateMsg && target.owner?.key && (target.owner?.rawMessage || target.owner?.message)) {
+				candidateMsg = { key: target.owner.key, message: target.owner.rawMessage || target.owner.message };
+			}
+			if (candidateMsg?.key && candidateMsg?.message) {
+				try {
+					const updated = await sock.updateMediaMessage(candidateMsg);
+					const refreshedMedia = extractMediaFromMessageObj(updated?.message || candidateMsg.message);
+					if (refreshedMedia) {
+						const refreshedTarget = prepareDownloadTarget({ msg: refreshedMedia.body, type: refreshedMedia.type });
+						if (isMediaSourceReady(refreshedTarget.msg)) {
+							const stream = await downloadContentFromMessage(refreshedTarget.msg, refreshedTarget.messageType);
+							return { stream, ...refreshedTarget, owner: target.owner, fullStored: updated || candidateMsg };
+						}
+					}
+				} catch {}
+			}
+		}
+		if (MEDIA_UNAVAILABLE_RE.test(err?.message || "")) {
+			err.isMediaUnavailable = true;
+			err.isViewOnceRestricted = Boolean(target.msg?.viewOnce || target.owner?.isViewOnce || target.fullStored?.key?.isViewOnce);
+		}
+		throw err;
+	}
 };
 
 // [LID]
@@ -1003,20 +1092,19 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 
 	// [SOCKET:MEDIA]
 	sock.downloadMediaMessage = async (message) => {
-		const { msg, messageType } = prepareDownloadTarget(message);
-		const stream = await downloadContentFromMessage(msg, messageType);
+		const { stream } = await openMediaStream(sock, message);
 		const chunks = [];
 		for await (const chunk of stream) chunks.push(chunk);
 		return Buffer.concat(chunks);
 	};
 
 	sock.downloadMediaMessageStream = async (message) => {
-		const { msg, messageType } = prepareDownloadTarget(message);
-		return await downloadContentFromMessage(msg, messageType);
+		const { stream } = await openMediaStream(sock, message);
+		return stream;
 	};
 
 	sock.downloadAndSaveMediaMessage = async (message, filename, attachExtension = true) => {
-		const { msg, mime, messageType } = prepareDownloadTarget(message);
+		const { stream, mime } = await openMediaStream(sock, message);
 		const ext = mime.split("/")[1]?.split(";")[0] || "bin";
 		const dir = path.join(__dirname, "../database/temp");
 		await fs.promises.mkdir(dir, { recursive: true });
@@ -1024,7 +1112,6 @@ async function Solving(sock, store, sessionPath = "./nazedev") {
 		const randomName = crypto.randomBytes(6).readUIntLE(0, 6).toString(36);
 		const trueFileName = attachExtension ? path.join(dir, `${filename || randomName}.${ext}`) : path.join(dir, filename || randomName);
 
-		const stream = await downloadContentFromMessage(msg, messageType);
 		return new Promise((resolve, reject) => {
 			const writeStream = fs.createWriteStream(trueFileName);
 			const cleanup = (err) => {
@@ -1861,9 +1948,13 @@ async function Serialize(sock, msg, store) {
 	if (m.message) {
 		const extracted = extractMessageContent(m.message) || m.message;
 		m.type = getContentType(extracted) || getContentType(m.message) || Object.keys(m.message)[0];
-		m.isViewOnce = Boolean(m.message.viewOnceMessage || m.message.viewOnceMessageV2 || m.message.viewOnceMessageV2Extension);
+		m.isViewOnce = Boolean(m.message.viewOnceMessage || m.message.viewOnceMessageV2 || m.message.viewOnceMessageV2Extension || m.key?.isViewOnce);
 		const inner = extracted[m.type] || m.message[m.type];
 		m.msg = inner?.message ? inner.message[getContentType(inner.message) || Object.keys(inner.message)[0]] : inner?.editedMessage ? inner.editedMessage : extractMessageContent(inner) || inner;
+		if (m.msg?.viewOnce === true) m.isViewOnce = true;
+		if (m.msg && typeof m.msg === "object") {
+			Object.defineProperty(m.msg, "_mediaOwner", { value: m, enumerable: false, configurable: true });
+		}
 		m.nativeFlowId = extractNativeFlowResponseId(m.msg, m.message);
 		m.nativeFlowText = extractNativeFlowResponseText(m.msg, m.message);
 		m.body =
@@ -2007,10 +2098,16 @@ async function Serialize(sock, msg, store) {
 					(botLidLocal && (areJidsSameUser(rawQuotedParticipant, botLidLocal) || areJidsSameUser(resolvedQuotedParticipant, botLidLocal))),
 				);
 
+				const unwrappedQ = extractMessageContent(qMsg) || qMsg;
+				const qType = getContentType(unwrappedQ) || getContentType(qMsg) || Object.keys(qMsg)[0];
+				const qInner = unwrappedQ?.[qType] ?? qMsg?.[qType];
+				const qMsgBody = qInner?.message ? qInner.message[getContentType(qInner.message) || Object.keys(qInner.message)[0]] : extractMessageContent(qInner) || qInner;
 				const quotedObj = {
 					...qMsg,
-					message: extractMessageContent(qMsg) || qMsg,
-					type: getContentType(qMsg) || Object.keys(qMsg)[0],
+					rawMessage: qMsg,
+					message: unwrappedQ,
+					type: qType,
+					isViewOnce: Boolean(qMsg.viewOnceMessage || qMsg.viewOnceMessageV2 || qMsg.viewOnceMessageV2Extension || qMsgBody?.viewOnce === true),
 					id: m.msg.contextInfo.stanzaId,
 					chat: m.msg.contextInfo.remoteJid || m.chat,
 					sender: sock.decodeJid(resolvedQuotedParticipant || rawQuotedParticipant),
@@ -2023,7 +2120,10 @@ async function Serialize(sock, msg, store) {
 					fromMe: isQuotedFromMe,
 					id: m.msg?.contextInfo?.stanzaId,
 				};
-				quotedObj.msg = extractMessageContent(qMsg[quotedObj.type]) || qMsg[quotedObj.type];
+				quotedObj.msg = qMsgBody;
+				if (quotedObj.msg && typeof quotedObj.msg === "object") {
+					Object.defineProperty(quotedObj.msg, "_mediaOwner", { value: quotedObj, enumerable: false, configurable: true });
+				}
 				quotedObj.device = getDevice(quotedObj.id);
 				quotedObj.fromMe = isQuotedFromMe;
 				quotedObj.mentionedJid = quotedObj?.msg?.contextInfo?.mentionedJid?.map((a) => sock.findJidByLid(a, store, true)) || [];
@@ -2067,7 +2167,7 @@ async function Serialize(sock, msg, store) {
 				quotedObj.command = quotedObj.body && quotedObj.body.replace(quotedObj.prefix, "").trim().split(/ +/).shift();
 				quotedObj.isMedia = Boolean(quotedObj.msg?.mimetype || quotedObj.msg?.thumbnailDirectPath);
 				if (quotedObj.isMedia) {
-					quotedObj.fileSha256 = quotedObj[quotedObj.type]?.fileSha256 || "";
+					quotedObj.fileSha256 = quotedObj.msg?.fileSha256 || quotedObj[quotedObj.type]?.fileSha256 || "";
 					quotedObj.mime = quotedObj.msg?.mimetype;
 					quotedObj.size = quotedObj.msg?.fileLength;
 					quotedObj.height = quotedObj.msg?.height || "";
