@@ -68,9 +68,12 @@ async function generalSettings() {
 		showBanner();
 		sectionHeader("General Settings");
 
+		const rawBrowser = readSetting("browser");
+		const isAndroidCfg = Array.isArray(rawBrowser) ? String(rawBrowser[1] || "").toLowerCase().includes("android") : String(rawBrowser || "ubuntu").toLowerCase().startsWith("android");
 		const fields = [
 			["Bot Name", readSetting("botname") || "Hitori Bot"],
 			["Auth Method", readSetting("pairing_code") === false ? "QR Code" : "Pairing Code"],
+			["Browser Mode", isAndroidCfg ? "Android Companion (Experimental)" : "Web (Ubuntu Chrome)"],
 			["Bot Number", readSetting("number_bot") || theme.muted("Not set (Prompt on start)")],
 			["Author", readSetting("author") || "Nazedev"],
 			["Pack Name", readSetting("packname") || "Bot WhatsApp"],
@@ -89,6 +92,7 @@ async function generalSettings() {
 			choices: [
 				{ name: "Bot Name", value: "botname" },
 				{ name: "Auth Method (Pairing / QR)", value: "pairing_code" },
+				{ name: "Browser Mode (Web / Android)", value: "browser" },
 				{ name: "Bot Number", value: "number_bot" },
 				{ name: "Author", value: "author" },
 				{ name: "Pack Name", value: "packname" },
@@ -148,6 +152,17 @@ async function generalSettings() {
 				],
 			});
 			writeSetting("pairing_code", mode);
+		} else if (choice === "browser") {
+			const mode = await select({
+				message: "Select WhatsApp browser identity:",
+				default: isAndroidCfg ? "android" : "ubuntu",
+				choices: [
+					{ name: `Web (Ubuntu Chrome)  ${theme.dim("— Default, Pairing Code + QR, Personal & Business")}`, value: "ubuntu" },
+					{ name: `Android Companion    ${theme.dim("— Experimental (View-Once), QR only, Personal WA only")}`, value: "android" },
+				],
+			});
+			writeSetting("browser", mode);
+			logWarning("Changing browser mode requires clearing the session and re-linking via QR code.");
 		} else if (choice === "listprefix") {
 			let current = readSetting("listprefix") || ["+", "!", "."];
 			if (!Array.isArray(current)) current = [String(current)];
