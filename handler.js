@@ -7269,6 +7269,15 @@ const sock = async (sock, m, store) => {
 				}
 		}
 	} catch (e) {
+		const isMediaErr = Boolean(
+			e?.isMediaUnavailable || /No valid media URL or directPath|Cannot derive from empty media key|Invalid media directPath|Media URL is not on a WhatsApp media host/i.test(e?.message || ""),
+		);
+		if (isMediaErr) {
+			if (e?.isViewOnceRestricted) {
+				return m.reply("❌ Media view-once tidak dapat diunduh pada sesi WhatsApp Web karena dibatasi oleh server WhatsApp.");
+			}
+			return m.reply("❌ Media tidak dapat diunduh (URL media sudah kedaluwarsa, rusak, atau tidak tersedia). Silakan kirim ulang medianya.");
+		}
 		console.log(e);
 		if (e?.message?.includes("No sessions") || e?.message?.includes("ffmpeg exited with code") || e?.code === "ERR_FR_MAX_BODY_LENGTH_EXCEEDED" || e?.message?.includes("maxBodyLength limit") || e?.message?.includes("rate-overlimit")) return;
 		const errorKey = e?.code || e?.name || e?.message?.slice(0, 100) || "unknown_error";
