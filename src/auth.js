@@ -418,6 +418,25 @@ export const saveLidMapping = async (sessionPath, lid, pn) => {
 
 const isValidGroupMetadata = (metadata) => Boolean(metadata && Array.isArray(metadata.participants) && metadata.participants.length > 0);
 
+export const resolveBrowserConfig = (browserOpt) => {
+	const raw = browserOpt ?? (process.argv.includes("--android") ? "android" : process.env.BOT_BROWSER || global.browser || "ubuntu");
+	if (Array.isArray(raw) && raw.length === 3) return raw.map(String);
+	const mode = String(raw || "ubuntu").trim();
+	const lower = mode.toLowerCase();
+	if (lower === "android" || lower.startsWith("android:")) {
+		const label = mode.includes(":") ? mode.slice(mode.indexOf(":") + 1).trim() || "13" : "13";
+		return typeof Browsers.android === "function" ? Browsers.android(label) : [label, "Android", ""];
+	}
+	if (lower === "macos") return Browsers.macOS("Chrome");
+	if (lower === "windows") return Browsers.windows("Chrome");
+	return Browsers.ubuntu("Chrome");
+};
+
+export const isAndroidBrowser = (browserOpt) => {
+	const cfg = resolveBrowserConfig(browserOpt);
+	return String(cfg[1] || "").toLowerCase().includes("android");
+};
+
 export function createSocketConfig({ version, logger, state, msgRetryCounterCache, getMessage, stores = [] }) {
 	return {
 		version,
@@ -442,7 +461,7 @@ export function createSocketConfig({ version, logger, state, msgRetryCounterCach
 		defaultQueryTimeoutMs: 60000,
 		connectTimeoutMs: 60000,
 		keepAliveIntervalMs: 30000,
-		browser: Browsers.ubuntu("Chrome"),
+		browser: resolveBrowserConfig(),
 		generateHighQualityLinkPreview: false,
 		transactionOpts: {
 			maxCommitRetries: 10,
